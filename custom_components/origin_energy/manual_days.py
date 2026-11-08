@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any
 
@@ -80,30 +81,52 @@ def days_with_manual_data(
     return frozenset(days)
 
 
-def last_manual_entry(
-    rows: Iterable[Mapping[str, Any]] | None, tz: tzinfo
-) -> tuple[date, float] | None:
-    """The last day the manual statistic changed, and its reading now.
+@dataclass(frozen=True)
+class ManualReading:
+    """Where the manual statistic's reading last moved, and what has crept in since."""
 
-    `rows` is ``statistics_during_period(..., "hour", None, {"change", "state"})``
-    output, oldest first. The reading is the statistic's latest ``state``: once
-    nobody is entering anything the sensor just holds its last value, so that
-    is the last reading entered. None when it never changed.
+    day: date  # the last local day on which the reading itself changed
+    state: float  # the reading now (the statistic's latest state)
+    # Growth in the statistic's running sum after that day. Normally zero,
+    # because a reading that moves is what moves the sum; it is non-zero when
+    # usage was added to the statistic without the sensor moving (a statistic
+    # adjusted or added by hand).
+    sum_after: float
+
+
+def last_reading_change(
+    rows: Iterable[Mapping[str, Any]] | None, tz: tzinfo
+) -> ManualReading | None:
+    """The last local day the manual statistic's reading changed.
+
+    `rows` is ``statistics_during_period(..., "hour", None, {"state", "sum"})``
+    output, oldest first. A day counts when its closing state differs from the
+    previous day's, so a state that blips within a day and comes back (as an
+    added statistic can) is not mistaken for a new reading. None when the
+    reading never changed.
     """
-    ordered = list(rows or ())
-    last_day: date | None = None
-    for row in ordered:
-        change = row.get("change")
-        if change is None or abs(float(change)) < MIN_CHANGE:
+    days: dict[date, tuple[float, float]] = {}  # day -> (closing state, closing sum)
+    state_now: float | None = None
+    sum_now: float | None = None
+    for row in sorted(rows or (), key=lambda r: float(r["start"])):
+        state, total = row.get("state"), row.get("sum")
+        if state is None:
             continue
         start = datetime.fromtimestamp(float(row["start"]), tz=timezone.utc)
-        last_day = local_day(start, tz)
-    if last_day is None:
+        closing_sum = float(total) if total is not None else 0.0
+        days[local_day(start, tz)] = (float(state), closing_sum)
+        state_now, sum_now = float(state), closing_sum
+
+    last_day: date | None = None
+    previous: float | None = None
+    for day in sorted(days):
+        state = days[day][0]
+        if previous is not None and abs(state - previous) >= MIN_CHANGE:
+            last_day = day
+        previous = state
+    if last_day is None or state_now is None or sum_now is None:
         return None
-    for row in reversed(ordered):
-        if row.get("state") is not None:
-            return last_day, float(row["state"])
-    return None
+    return ManualReading(last_day, state_now, sum_now - days[last_day][1])
 
 
 def end_of_local_day(day: date, tz: tzinfo) -> datetime:

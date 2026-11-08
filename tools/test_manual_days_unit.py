@@ -138,7 +138,7 @@ from origin_energy.manual_days import (  # noqa: E402
     days_with_manual_data,
     end_of_local_day,
     expand_to_local_days,
-    last_manual_entry,
+    last_reading_change,
     local_day,
     parse_statistic_id,
 )
@@ -185,22 +185,28 @@ try:
 except Exception as err:  # no tz database on this machine
     print(f"  skip Sydney checks ({err.__class__.__name__}: install tzdata to run them)")
 
-def mrow(moment, change, state):
-    return {"start": moment.timestamp(), "change": change, "state": state}
+def mrow(moment, state, total):
+    return {"start": moment.timestamp(), "state": state, "sum": total}
 
 
-check(
-    "last_manual_entry: last changed day + latest reading",
-    last_manual_entry([mrow(hr(22, 12), 5.0, 105.0), mrow(hr(23, 12), 0.0, 105.0), mrow(hr(24, 12), 0.0, 105.0)], UTC),
-    (date(2026, 10, 22), 105.0),
-)
-check(
-    "last_manual_entry: the later of two entries wins",
-    last_manual_entry([mrow(hr(22, 12), 5.0, 105.0), mrow(hr(25, 9), 7.0, 112.0), mrow(hr(26, 0), 0.0, 112.0)], UTC),
-    (date(2026, 10, 25), 112.0),
-)
-check("last_manual_entry: never changed", last_manual_entry([mrow(hr(22, 12), 0.0, 100.0)], UTC), None)
-check("last_manual_entry: no rows", last_manual_entry(None, UTC), None)
+# a reading entered on the 22nd (100 -> 105), held afterwards
+held = [mrow(hr(21, 12), 100.0, 0.0), mrow(hr(22, 12), 105.0, 5.0), mrow(hr(23, 12), 105.0, 5.0), mrow(hr(24, 12), 105.0, 5.0)]
+got = last_reading_change(held, UTC)
+check("last_reading_change: day + reading + nothing extra", (got.day, got.state, got.sum_after), (date(2026, 10, 22), 105.0, 0.0))
+got = last_reading_change(held[:3] + [mrow(hr(25, 9), 112.0, 12.0), mrow(hr(26, 0), 112.0, 12.0)], UTC)
+check("last_reading_change: the later reading wins", (got.day, got.state, got.sum_after), (date(2026, 10, 25), 112.0, 0.0))
+# usage added to the statistic by hand on the 24th: the sum grows, the sensor does not
+edited = held[:3] + [mrow(hr(24, 12), 105.0, 25.0), mrow(hr(25, 12), 105.0, 25.0)]
+got = last_reading_change(edited, UTC)
+check("last_reading_change: a sum-only edit is not a new reading", (got.day, got.state), (date(2026, 10, 22), 105.0))
+check("last_reading_change: ...but its usage is carried", got.sum_after, 20.0)
+# a one-hour blip on the 24th that comes back the same day
+blip = held[:3] + [mrow(hr(24, 6), 999.0, 5.0), mrow(hr(24, 12), 105.0, 5.0)]
+check("last_reading_change: a blip that returns the same day is ignored", last_reading_change(blip, UTC).day, date(2026, 10, 22))
+check("last_reading_change: reading never moved", last_reading_change([mrow(hr(22, 12), 100.0, 0.0), mrow(hr(23, 12), 100.0, 0.0)], UTC), None)
+check("last_reading_change: single day", last_reading_change([mrow(hr(22, 12), 100.0, 0.0)], UTC), None)
+check("last_reading_change: no rows", last_reading_change(None, UTC), None)
+check("last_reading_change: rows without a state are ignored", last_reading_change([{"start": hr(22, 1).timestamp(), "state": None, "sum": 1.0}], UTC), None)
 check("end_of_local_day (UTC)", end_of_local_day(date(2026, 10, 22), UTC), hr(23, 0))
 try:
     check("end_of_local_day (Sydney, AEDT)", end_of_local_day(date(2026, 10, 31), ZoneInfo("Australia/Sydney")), hr(31, 13))
@@ -576,6 +582,28 @@ mt3 = run(c._async_meter_total())
 check("new entry: reading rebased", mt3.reading, 1052.5)
 check("new entry: reading day moves", mt3.reading_day, date(2026, 10, 29))
 check("new entry: only Origin's usage after that day is added", abs(mt3.origin_kwh - sum(origin.wh(h) / 1000 for h in hours(hr(30, 0), hr(30, 5)))) < 1e-9, True)
+
+# the case that went wrong: usage added to the manual statistic by hand for a day (the
+# sum grows from then on, the sensor's own value does not)
+EXTRA = 11.0
+store = Store()
+manual_series(store, hr(20, 0), hr(30, 9), {hr(22, 12): 21.5, hr(27, 20): 25.0})
+for h, r in store.rows[MANUAL].items():
+    if h >= hr(28, 6):
+        r["sum"] += EXTRA  # state is left alone
+origin = FakeOrigin(hr(20, 0), hr(29, 23))
+c = make(store, origin, MANUAL)
+run(c._async_backfill())
+mt = run(c._async_meter_total())
+check("hand-added statistic: reading day stays the last real reading", mt.reading_day, date(2026, 10, 27))
+check("hand-added statistic: reading stays the sensor's", mt.reading, 1046.5)
+check("hand-added statistic: its usage is added to the total", abs(mt.manual_kwh - EXTRA) < 1e-9, True)
+check("hand-added statistic: that day is skipped for Origin", hr(28, 12) not in store.snapshot(OWN), True)
+check(
+    "hand-added statistic: total = reading + hand-added usage + Origin's other days",
+    abs(mt.total - (1046.5 + EXTRA + sum(origin.wh(h) / 1000 for h in day_hours(29)))) < 1e-9,
+    True,
+)
 
 # no manual statistic: just what Origin reported
 store = Store()

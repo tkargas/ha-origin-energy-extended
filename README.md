@@ -186,17 +186,22 @@ The integration adds a sensor, **Electricity meter total**
 (`sensor.origin_energy_electricity_meter_total`), so you can watch a running
 meter reading without typing it in:
 
-> last reading in your manual statistic + what Origin has reported since the
-> last day that statistic recorded usage
+> the manual sensor's reading + usage added to the manual statistic by hand
+> since that reading + what Origin has reported since the day that reading
+> last changed
 
 It is updated on every poll. It only reads the two statistics and has no
 state class, so Home Assistant records no statistics for it and the Energy
 dashboard cannot use it: nothing is counted twice. Its attributes show the
-reading and day it started from and the kWh Origin added since.
+reading and day it started from, and the kWh added since by hand
+(`manual_usage_since`) and by Origin (`origin_usage_since`).
 
-- When you enter a new reading it starts again from that reading.
-- The reading is taken as the end of the day you entered it, so usage later
-  that same day is not included until the next reading.
+- When the sensor's reading changes (you enter a new reading) it starts again
+  from that reading.
+- A statistic you add or adjust by hand for a day, without the sensor's value
+  changing, does not restart it: that usage is simply added.
+- The reading is taken as the end of the day it changed, so usage later that
+  same day is not included until the next reading.
 - With no manual statistic it is simply the total Origin has reported.
 
 ## Limitations

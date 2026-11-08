@@ -75,7 +75,7 @@ from .manual_days import (
     days_with_manual_data,
     end_of_local_day,
     expand_to_local_days,
-    last_manual_entry,
+    last_reading_change,
     local_day,
 )
 
@@ -142,11 +142,14 @@ class MeterTotal:
     """A running meter total built from the last manual reading plus Origin."""
 
     total: float
-    # The manual statistic's reading and the local day it was last changed on;
-    # both None when there is no manual statistic (or it never changed), in
+    # The manual statistic's reading and the local day it last moved on; both
+    # None when there is no manual statistic (or its reading never moved), in
     # which case `total` is just everything Origin has reported.
     reading: float | None
     reading_day: date | None
+    # Usage added to the manual statistic after `reading_day` without its
+    # reading moving (a statistic added or adjusted by hand).
+    manual_kwh: float
     # kWh Origin reported for the days after `reading_day`.
     origin_kwh: float
 
@@ -664,13 +667,15 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         }
 
     async def _async_meter_total(self) -> MeterTotal | None:
-        """The last manual reading plus what Origin reports since.
+        """The manual statistic's reading plus the usage recorded since it moved.
 
         Nothing is written anywhere: this only reads the two statistics, so
-        the Energy dashboard is unaffected. Origin's own statistic skips the
-        days the manual statistic covers and carries its running sum straight
-        across them, so the kWh it gained after the manual statistic's last
-        day is the end sum minus the sum at the end of that day.
+        the Energy dashboard is unaffected. Two things can have been added
+        since the reading last moved: usage put into the manual statistic by
+        hand (its sum grew but the sensor did not), and Origin's days. Origin's
+        statistic skips the days the manual one covers and carries its running
+        sum straight across them, so what it gained after the reading's last
+        day is its end sum minus its sum at the end of that day.
         """
         instance = get_instance(self.hass)
         # Statistics are written through the recorder's queue; let the rows
@@ -698,6 +703,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
 
         reading: float | None = None
         reading_day: date | None = None
+        manual_kwh = 0.0
         origin_kwh = end_sum
         if self._manual_statistic_id is not None:
             manual = await instance.async_add_executor_job(
@@ -708,13 +714,14 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 {self._manual_statistic_id},
                 "hour",
                 None,
-                {"change", "state"},
+                {"state", "sum"},
             )
-            entry = last_manual_entry(
+            entry = last_reading_change(
                 manual.get(self._manual_statistic_id), self.timezone
             )
             if entry is not None:
-                reading_day, reading = entry
+                reading_day, reading = entry.day, entry.state
+                manual_kwh = entry.sum_after
                 before = await instance.async_add_executor_job(
                     statistics_during_period,
                     self.hass,
@@ -730,9 +737,10 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 origin_kwh = max(end_sum - base, 0.0)
 
         return MeterTotal(
-            total=(reading or 0.0) + origin_kwh,
+            total=(reading or 0.0) + manual_kwh + origin_kwh,
             reading=reading,
             reading_day=reading_day,
+            manual_kwh=manual_kwh,
             origin_kwh=origin_kwh,
         )
 

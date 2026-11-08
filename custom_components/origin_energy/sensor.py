@@ -69,7 +69,7 @@ class OriginEnergyLastUpdateSensor(
 class OriginEnergyMeterTotalSensor(
     CoordinatorEntity[OriginEnergyCoordinator], SensorEntity
 ):
-    """Electricity meter total: the last manual reading plus Origin's usage since.
+    """Electricity meter total: the last manual reading plus usage recorded since.
 
     Without a manual statistic it is simply the total Origin has reported.
     """
@@ -101,5 +101,6 @@ class OriginEnergyMeterTotalSensor(
         return {
             "last_manual_reading": total.reading,
             "last_manual_day": total.reading_day.isoformat() if total.reading_day else None,
+            "manual_usage_since": round(total.manual_kwh, 3),
             "origin_usage_since": round(total.origin_kwh, 3),
         }
