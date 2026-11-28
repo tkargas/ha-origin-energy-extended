@@ -269,10 +269,16 @@ class OriginEnergyOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Choose between the import settings and the United Energy sign-in."""
-        menu = ["settings", "ue_sign_in"]
+        # Labels given here as well as in the translations: a dict's values
+        # are shown as-is, so the menu is readable even when Home Assistant
+        # is still serving an older copy of this integration's text.
+        menu = {
+            "settings": "Import settings (Auto/Manual, update interval, manual statistic)",
+            "ue_sign_in": "Sign in to United Energy",
+        }
         link = self._link()
         if link is not None and link.signed_in:
-            menu.append("ue_sign_out")
+            menu["ue_sign_out"] = "Sign out of United Energy"
         return self.async_show_menu(step_id="init", menu_options=menu)
 
     async def async_step_settings(
