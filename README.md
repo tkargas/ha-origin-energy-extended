@@ -180,6 +180,45 @@ day may still be downloaded, but it is not added to the statistics.
   writing over your manual days. Clear the field to go back to importing
   everything.
 
+### Filling days Origin has no data for from United Energy
+
+Origin's feed sometimes misses a day, or stops for a few days. The same
+meter's readings are also published by the distributor, United Energy, on
+its myEnergy portal (myenergy.ue.com.au). To use it as a fallback, go to
+**Settings → Devices & services → Origin Energy → Configure → Sign in to
+United Energy**, enter your myEnergy email and password, then the code
+myEnergy sends by email or SMS.
+
+The rule is applied one local day (12:00 am to 11:59 pm) at a time:
+
+- **A day with manual data** (see above): nothing is written, from anywhere.
+- **A day already filled from United Energy**: it stays United Energy's. If
+  Origin's data for that day turns up later, it is not imported.
+- **A day Origin has data for**: Origin's data, as before.
+- **A day Origin has no data for**: United Energy's data, once United Energy
+  has the whole day. A day Origin skipped (it has published later days) is
+  filled straight away; when Origin is simply behind, United Energy is only
+  used once the day is 2 days old, so Origin's late batch normally wins.
+
+United Energy's hours go into Origin's own consumption statistic, so the
+Energy dashboard sees one series. United Energy gives no prices, so those
+days add nothing to the cost statistic.
+
+- The password is used once and not stored. myEnergy wants a new code on
+  every sign-in, so the session is kept alive instead (a request every 45
+  minutes). If it ends anyway (for example Home Assistant was off for a few
+  hours), a repair notice asks you to sign in again; Origin keeps importing
+  on its own meanwhile.
+- Signing out stops new days being filled. Days already filled stay as they
+  are.
+- Not yet tested against a live United Energy account: the portal is the
+  one CitiPower and Powercor use, and the United Energy username suffix
+  (`.UE`) is inferred. If sign-in is refused with the right password, try
+  typing your email with the suffix yourself, e.g. `you@example.com.UE`.
+- The myEnergy client is adapted from
+  [ha-citipower-myenergy](https://github.com/markesss/ha-citipower-myenergy)
+  (MIT).
+
 ### Seeing a meter total
 
 The integration adds a sensor, **Electricity meter total**

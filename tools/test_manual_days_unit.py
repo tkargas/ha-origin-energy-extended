@@ -106,6 +106,10 @@ def install_stubs():
     _stub("homeassistant.exceptions", ConfigEntryAuthFailed=ConfigEntryAuthFailed)
     _stub("homeassistant.helpers")
     _stub("homeassistant.helpers.aiohttp_client")
+    # Only imported for the United Energy link, which these tests replace.
+    for name in ("event", "storage", "issue_registry"):
+        _stub(f"homeassistant.helpers.{name}")
+    _stub("certifi")
     _stub(
         "homeassistant.helpers.update_coordinator",
         DataUpdateCoordinator=_DataUpdateCoordinator,
@@ -288,6 +292,7 @@ class FakeOrigin:
         self.first = first
         self.last = last_published_hour  # last hour that has data
         self.queries = []
+        self.missing_days = set()  # days of the month Origin has no data for
         self.wh = lambda hour: (int(hour.timestamp() // 3600) % 7 + 1) * 100  # 100..700 Wh
 
     async def async_get_usage(self, agreement, start, end, unit):
@@ -295,7 +300,7 @@ class FakeOrigin:
         points = []
         h = start.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
         while h <= end and len(points) < 24 * 8:
-            has = self.first <= h <= self.last
+            has = self.first <= h <= self.last and h.day not in self.missing_days
             points.append(
                 {
                     "type": "ACTUAL" if has else "MISSING",
@@ -319,7 +324,7 @@ async def _run_job(fn, *args):
     return fn(*args)
 
 
-def make(store, origin, manual_id=None, tz=UTC):
+def make(store, origin, manual_id=None, tz=UTC, united_energy=None):
     ns = types.SimpleNamespace(
         get_instance=lambda hass: types.SimpleNamespace(
             async_add_executor_job=_run_job,
@@ -345,6 +350,7 @@ def make(store, origin, manual_id=None, tz=UTC):
     c.cost_statistic_id = OWN_COST
     c._manual_statistic_id = manual_id
     c._backfill_task = None
+    c.united_energy = united_energy
     c._import_lock = asyncio.Lock()
     c.backfill_started = 0
     c.async_request_refresh = lambda: None
@@ -635,6 +641,175 @@ c = make(store, origin, MANUAL)
 run(c._async_backfill())
 mt = run(c._async_meter_total())
 check("entries every day up to the 25th: Origin counts from the 26th", abs(mt.origin_kwh - sum(origin.wh(h) / 1000 for h in day_hours(26, 27, 28, 29))) < 1e-9, True)
+
+# --------------------------------------------------------------------------
+# 3. United Energy fills the days Origin has no data for
+# --------------------------------------------------------------------------
+from origin_energy.ue_fill import (  # noqa: E402
+    UNITED_ENERGY_WAIT,
+    dump_filled,
+    import_hours,
+    load_filled,
+    market_days,
+    united_energy_due,
+)
+from origin_energy.united_energy.const import MARKET_TZ  # noqa: E402
+from origin_energy.united_energy.nem12 import parse_nem12  # noqa: E402
+
+UE_KWH = 0.25  # every United Energy hour, so its rows are easy to tell apart
+
+
+class FakeLink:
+    """Stands in for UnitedEnergyLink: hands back UE_KWH for every hour asked for."""
+
+    def __init__(self, usable=True, has_days=None):
+        self.usable = usable
+        self.filled = {}
+        self.asked = []
+        self.has_days = has_days  # None = United Energy has every day
+
+    def filled_days(self):
+        return self.filled
+
+    async def async_hours_for_days(self, days, tz):
+        self.asked.append(sorted(days))
+        out = {}
+        for d in days:
+            if self.has_days is not None and d.day not in self.has_days:
+                continue
+            start = datetime.combine(d, datetime.min.time(), tzinfo=tz).astimezone(UTC)
+            out[d] = [(start + timedelta(hours=i), UE_KWH) for i in range(24)]
+        return out
+
+    async def async_mark_filled(self, days):
+        self.filled.update(days)
+
+
+def continuous(rows):
+    """Every row's sum is the row before's plus its own state (nothing double counted or lost)."""
+    ordered = sorted(rows)
+    return all(
+        abs(rows[b]["sum"] - rows[a]["sum"] - rows[b]["state"]) < 1e-9
+        for a, b in zip(ordered, ordered[1:])
+    )
+
+
+print("L. helpers")
+check("due: Origin already past the day -> straight away", united_energy_due(date(2026, 10, 28), UTC, _FakeDt.NOW, hr(29, 1)), True)
+check("due: Origin not past it, under the wait -> not yet", united_energy_due(date(2026, 10, 28), UTC, _FakeDt.NOW, hr(27, 0)), False)
+check("due: Origin not past it, over the wait -> yes", united_energy_due(date(2026, 10, 27), UTC, _FakeDt.NOW, hr(27, 0)), True)
+check("due: today never (not over yet)", united_energy_due(date(2026, 10, 30), UTC, _FakeDt.NOW, hr(30, 9)), False)
+check("wait is 48 hours", UNITED_ENERGY_WAIT, timedelta(hours=48))
+nem = "100,NEM12,202610300100,UE,\n200,6400000000,E1E2,E1,E1,,M1,KWH,60,\n" \
+    "300,20261024," + ",".join(["1.0"] * 24) + ",A,,,20261025010000,\n" \
+    "200,6400000000,E1E2,E2,E2,,M1,KWH,60,\n" \
+    "300,20261024," + ",".join(["0.5"] * 24) + ",A,,,20261025010000,\n" \
+    "200,6400000000,B1,B1,B1,,M1,KWH,60,\n" \
+    "300,20261024," + ",".join(["9.0"] * 24) + ",A,,,20261025010000,\n900\n"
+channels = parse_nem12(nem)
+aest = timezone(timedelta(hours=10))
+got = import_hours(channels, date(2026, 10, 24), aest)
+check("import_hours: a whole AEST day, every hour", len(got or []), 24)
+check("import_hours: import channels added, export left out", {kwh for _, kwh in got}, {1.5})
+check("import_hours: hours are UTC instants", got[0][0], datetime(2026, 10, 23, 14, tzinfo=UTC))
+check("import_hours: a day it does not have", import_hours(channels, date(2026, 10, 25), aest), None)
+check("import_hours: half a day is not enough (UTC day = two AEST days)", import_hours(channels, date(2026, 10, 24), UTC), None)
+nulls = nem.replace(",A,,,20261025010000,\n200,6400000000,E1E2,E2", ",N,,,20261025010000,\n200,6400000000,E1E2,E2", 1)
+check("import_hours: null readings are not used", import_hours(parse_nem12(nulls), date(2026, 10, 24), aest), None)
+check("market_days: AEST day for an AEST day", market_days([date(2026, 10, 24)], aest), (date(2026, 10, 24), date(2026, 10, 24)))
+check("market_days: a UTC day needs two AEST days", market_days([date(2026, 10, 24)], UTC), (date(2026, 10, 24), date(2026, 10, 25)))
+check("market_days: none", market_days([], UTC), None)
+sample = {date(2026, 10, 24): [(hr(24, 0), 0.25), (hr(24, 1), 0.5)]}
+check("filled days survive storage", load_filled(dump_filled(sample)), sample)
+check("stored garbage is ignored", load_filled({"nope": 1, "2026-10-01": "x"}), {})
+check("MARKET_TZ is +10", MARKET_TZ.utcoffset(None), timedelta(hours=10))
+
+print("M. a day Origin skipped is filled from United Energy")
+store = Store()
+origin = FakeOrigin(hr(20, 0), hr(29, 23))
+origin.missing_days = {24}
+link = FakeLink()
+c = make(store, origin, None, united_energy=link)
+run(c._async_backfill())
+own = store.snapshot(OWN)
+check("every day 20-29 has rows", sorted(own), day_hours(20, 21, 22, 23, 24, 25, 26, 27, 28, 29))
+check("day 24 is United Energy's", {r["state"] for h, r in own.items() if h.day == 24}, {UE_KWH})
+check("other days are Origin's", all(abs(r["state"] - origin.wh(h) / 1000) < 1e-9 for h, r in own.items() if h.day != 24), True)
+check("sums continuous across the filled day", continuous(own), True)
+check("day 24 recorded as filled", sorted(link.filled), [date(2026, 10, 24)])
+check("United Energy asked only for day 24", link.asked, [[date(2026, 10, 24)]])
+cost = store.snapshot(OWN_COST)
+check("filled hours add nothing to cost", {r["state"] for h, r in cost.items() if h.day == 24}, {0.0})
+
+print("N. Origin's data for a filled day turns up later: not imported")
+origin.missing_days = set()
+origin.wh = lambda h: 999  # anything Origin sends now would stand out
+origin.last = hr(30, 5)
+store.writes.clear()
+link.asked.clear()
+run(c._async_import_recent())
+own = store.snapshot(OWN)
+check("day 24 still United Energy's", {r["state"] for h, r in own.items() if h.day == 24}, {UE_KWH})
+check("United Energy not asked again", link.asked, [])
+check("sums still continuous", continuous(own), True)
+check("new hours of day 30 added from Origin", [h for h in own if h >= hr(30, 0)], hours(hr(30, 0), hr(30, 5)))
+
+print("O. a manual day Origin also has no data for: nothing at all")
+store = Store()
+manual_series(store, hr(20, 0), hr(30, 9), {hr(24, 12): 30.0})
+origin = FakeOrigin(hr(20, 0), hr(29, 23))
+origin.missing_days = {24, 26}
+link = FakeLink()
+c = make(store, origin, MANUAL, united_energy=link)
+run(c._async_backfill())
+own = store.snapshot(OWN)
+check("manual day 24 has no rows", [h for h in own if h.day == 24], [])
+check("day 26 filled from United Energy", {r["state"] for h, r in own.items() if h.day == 26}, {UE_KWH})
+check("United Energy never asked for the manual day", link.asked, [[date(2026, 10, 26)]])
+check("sums continuous", continuous(own), True)
+
+print("P. Origin stalled: only days older than the wait are filled")
+store = Store()
+origin = FakeOrigin(hr(20, 0), hr(26, 23))  # nothing after the 26th
+link = FakeLink()
+c = make(store, origin, None, united_energy=link)
+run(c._async_backfill())
+own = store.snapshot(OWN)
+check("27th (ended 58 h ago) filled; 28th, 29th and today not", sorted({h.day for h in own if h.day > 26}), [27])
+store.writes.clear()
+run(c._async_import_recent())
+check("a later poll still waits for the 28th", sorted({h.day for h in store.snapshot(OWN) if h.day > 26}), [27])
+check("sums continuous", continuous(store.snapshot(OWN)), True)
+
+print("Q. United Energy does not have the day yet, then does")
+store = Store()
+origin = FakeOrigin(hr(20, 0), hr(29, 23))
+origin.missing_days = {25}
+link = FakeLink(has_days=set())
+c = make(store, origin, None, united_energy=link)
+run(c._async_backfill())
+check("no rows for day 25 yet", [h for h in store.snapshot(OWN) if h.day == 25], [])
+check("not recorded as filled", link.filled, {})
+link.has_days = None
+run(c._async_import_recent())
+own = store.snapshot(OWN)
+check("next poll fills day 25", {r["state"] for h, r in own.items() if h.day == 25}, {UE_KWH})
+check("and the days after it are re-summed continuously", continuous(own), True)
+
+print("R. United Energy not signed in (or session ended): Origin only")
+store = Store()
+origin = FakeOrigin(hr(20, 0), hr(29, 23))
+origin.missing_days = {24}
+link = FakeLink(usable=False)
+c = make(store, origin, None, united_energy=link)
+run(c._async_backfill())
+check("the gap stays empty", [h for h in store.snapshot(OWN) if h.day == 24], [])
+check("United Energy not asked", link.asked, [])
+link.filled = {date(2026, 10, 24): [(h, UE_KWH) for h in day_hours(24)]}
+run(c._async_import_recent())
+own = store.snapshot(OWN)
+check("...but a day filled earlier is still kept as United Energy's", {r["state"] for h, r in own.items() if h.day == 24}, {UE_KWH})
+check("sums continuous", continuous(own), True)
 
 print()
 if FAILURES:

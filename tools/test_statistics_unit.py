@@ -61,8 +61,10 @@ def window(points, consumption_unit="WATT_HOUR", cost_unit="CENT"):
 
 
 def build(result, cursor):
-    # Unbound: the method reads nothing off self.
-    return OriginEnergyCoordinator._build_statistics(None, result, cursor)
+    # Both steps are static: neither reads anything off the coordinator.
+    return OriginEnergyCoordinator._accumulate(
+        OriginEnergyCoordinator._usable_points(result), cursor
+    )
 
 
 def main() -> None:

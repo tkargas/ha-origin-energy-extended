@@ -31,6 +31,14 @@
     "step": {
       "init": {
         "title": "Origin Energy options",
+        "menu_options": {
+          "settings": "Import settings (update interval, manual statistic)",
+          "ue_sign_in": "Sign in to United Energy (fills days Origin has no data for)",
+          "ue_sign_out": "Sign out of United Energy"
+        }
+      },
+      "settings": {
+        "title": "Origin Energy options",
         "description": "Origin publishes each day's usage in a single overnight batch, but the time it lands moves around by several hours. Polling more often than once a day means a late batch is still picked up the same day.\n\nEach poll is a single request, and re-reading a day that was already imported is harmless — it just corrects it.",
         "data": {
           "update_interval_hours": "Update interval (hours)",
@@ -42,13 +50,58 @@
           "manual_statistic_id": "The id of a statistic that holds your hand-entered readings for this meter, e.g. sensor.electricity_meter_total (see Developer tools > Statistics). For any day on which it recorded usage, nothing from Origin is added; every other day is added from Origin as normal. It is only read, never changed. Leave blank to import everything.",
           "reset_origin_statistics": "Use this if Origin's data and your manual data both show for the same days (double counted). It deletes Origin Energy's imported consumption and cost statistics, then re-imports everything from Origin except days on which your manual statistic has data. Your manual statistic is never touched. It resets to off afterwards."
         }
+      },
+      "ue_sign_in": {
+        "title": "Sign in to United Energy myEnergy",
+        "description": "When Origin has no data for a day, that day's usage is read from your distributor, United Energy, on its myEnergy portal (myenergy.ue.com.au) instead.\n\n- A day with manual data is never filled from anywhere.\n- A day filled from United Energy stays United Energy's: if Origin's data for it turns up later, it is not imported.\n- A day Origin skipped is filled straight away; when Origin is just behind, United Energy is only used once the day is 2 days old.\n- United Energy has no prices, so filled days add no cost.\n\nUse the email and password of your myEnergy account. The password is only used to sign in and is not stored. myEnergy sends a code by email or SMS next.",
+        "data": {
+          "email": "myEnergy email",
+          "password": "myEnergy password"
+        },
+        "data_description": {
+          "email": "If sign-in is refused, try the email with your portal suffix added yourself (e.g. you@example.com.UE)."
+        }
+      },
+      "ue_method": {
+        "title": "How should myEnergy send the code?",
+        "data": {
+          "method": "Send the code by"
+        }
+      },
+      "ue_code": {
+        "title": "Enter the myEnergy code",
+        "description": "myEnergy has sent a 6-digit code by {method}. Enter it below, or tick the box to have a new one sent.",
+        "data": {
+          "code": "Code",
+          "resend": "Send a new code"
+        }
+      },
+      "ue_nmi": {
+        "title": "Which meter?",
+        "description": "This myEnergy login can see more than one meter. Choose the one this Origin account is for.",
+        "data": {
+          "nmi": "Meter (NMI)"
+        }
+      },
+      "ue_sign_out": {
+        "title": "Sign out of United Energy",
+        "description": "Days Origin has no data for will no longer be filled. Days already filled from United Energy stay as they are, and Origin's data for them is still not imported."
       }
     },
     "error": {
       "invalid_statistic_id": "That is not a statistic id. Use an entity id such as sensor.electricity_meter_total, or leave it blank.",
       "reset_needs_statistic": "Enter the manual statistic first. Clearing without one would just re-import everything.",
       "reset_not_loaded": "The integration is not running. Reload it, then try again.",
-      "reset_timed_out": "Home Assistant did not finish clearing the statistics in time. Try again in a minute."
+      "reset_timed_out": "Home Assistant did not finish clearing the statistics in time. Try again in a minute.",
+      "ue_invalid_auth": "myEnergy refused that email address or password.",
+      "ue_cannot_connect": "Could not reach the myEnergy portal. Try again shortly.",
+      "ue_send_failed": "myEnergy could not send a code. Sign in again to retry.",
+      "ue_invalid_code": "That code was not accepted. Check it, or ask for a new one.",
+      "ue_unknown": "The myEnergy sign-in did not go as expected. The Home Assistant log has the details."
+    },
+    "abort": {
+      "reset_not_loaded": "The integration is not running. Reload it, then try again.",
+      "ue_no_meter": "Signed in, but no meter could be found on this myEnergy login."
     }
   },
   "entity": {
@@ -59,6 +112,12 @@
       "meter_total": {
         "name": "Electricity meter total"
       }
+    }
+  },
+  "issues": {
+    "united_energy_signed_out": {
+      "title": "United Energy sign-in needed",
+      "description": "The United Energy (myEnergy) session used to fill days Origin has no data for has ended, so those days are not being filled. Origin's own data is still imported.\n\nTo resume, open Settings > Devices & services > Origin Energy > Configure > Sign in to United Energy."
     }
   }
 }
