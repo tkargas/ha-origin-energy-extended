@@ -34,8 +34,8 @@ async def _async_entry_updated(
 async def async_setup_entry(hass: HomeAssistant, entry: OriginEnergyConfigEntry) -> bool:
     """Set up Origin Energy from a config entry."""
     coordinator = OriginEnergyCoordinator(hass, entry)
-    # Before the first refresh: the import reads the days already filled from
-    # United Energy, and uses a kept United Energy session if there is one.
+    # Before the first refresh, so the import can use a kept United Energy
+    # session if there is one.
     coordinator.united_energy = UnitedEnergyLink(hass, entry)
     await coordinator.united_energy.async_load()
     entry.async_on_unload(coordinator.united_energy.async_close)
@@ -58,5 +58,5 @@ async def async_unload_entry(hass: HomeAssistant, entry: OriginEnergyConfigEntry
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: OriginEnergyConfigEntry) -> None:
-    """Delete the stored United Energy session and filled days with the entry."""
+    """Delete the stored United Energy session with the entry."""
     await UnitedEnergyLink(hass, entry).async_remove()

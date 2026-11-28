@@ -39,7 +39,7 @@
       },
       "settings": {
         "title": "Origin Energy options",
-        "description": "Origin publishes each day's usage in a single overnight batch, but the time it lands moves around by several hours. Polling more often than once a day means a late batch is still picked up the same day.\n\nEach poll is a single request, and re-reading a day that was already imported is harmless — it just corrects it.",
+        "description": "Origin publishes each day's usage in a single overnight batch, but the time it lands moves around by several hours. Polling more often than once a day means a late batch is still picked up the same day.\n\nEach poll is a single request, and re-reading a day that was already imported is harmless — hours that already have data are never changed.",
         "data": {
           "update_interval_hours": "Update interval (hours)",
           "manual_statistic_id": "Manual statistic (optional)",
@@ -53,7 +53,7 @@
       },
       "ue_sign_in": {
         "title": "Sign in to United Energy myEnergy",
-        "description": "When Origin has no data for a day, that day's usage is read from your distributor, United Energy, on its myEnergy portal (myenergy.ue.com.au) instead.\n\n- A day with manual data is never filled from anywhere.\n- A day filled from United Energy stays United Energy's: if Origin's data for it turns up later, it is not imported.\n- A day Origin skipped is filled straight away; when Origin is just behind, United Energy is only used once the day is 2 days old.\n- United Energy has no prices, so filled days add no cost.\n\nUse the email and password of your myEnergy account. The password is only used to sign in and is not stored. myEnergy sends a code by email or SMS next.",
+        "description": "When Origin has no data for a day, that day's usage is read from your distributor, United Energy, on its myEnergy portal (myenergy.ue.com.au) instead.\n\nFor each day: Origin is checked first; if Origin has nothing, United Energy is checked; if neither has it yet, both are checked again next update. Once a day has data it is never changed: not by Origin's later corrections, and not by Origin's data for a day United Energy filled. A day with manual data is never filled from anywhere.\n\nUnited Energy has no prices, so filled days add no cost.\n\nUse the email and password of your myEnergy account. The password is only used to sign in and is not stored. myEnergy sends a code by email or SMS next.",
         "data": {
           "email": "myEnergy email",
           "password": "myEnergy password"
@@ -85,7 +85,7 @@
       },
       "ue_sign_out": {
         "title": "Sign out of United Energy",
-        "description": "Days Origin has no data for will no longer be filled. Days already filled from United Energy stay as they are, and Origin's data for them is still not imported."
+        "description": "Days Origin has no data for will no longer be filled. Data already written, from either source, is not touched."
       }
     },
     "error": {

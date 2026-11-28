@@ -101,9 +101,10 @@ DEFAULT_UPDATE_INTERVAL_HOURS = 4
 MIN_UPDATE_INTERVAL_HOURS = 1
 MAX_UPDATE_INTERVAL_HOURS = 24
 
-# Re-fetch a small trailing window on every update since Origin sometimes
-# revises the last day or two of usage/cost after the fact. This covers
-# *revisions* only; how fresh the data is comes from the API's own
+# Re-fetch a small trailing window on every update so days Origin publishes
+# late, or that are still missing, are picked up. Hours that already have
+# data are never changed, so Origin's later revisions of them are not
+# applied (see ue_fill.py). How fresh the data is comes from the API's own
 # lastReadingDate, and the overlap is measured back from that rather than
 # from wall-clock now, so late-arriving data still gets covered.
 OVERLAP_DAYS = 5

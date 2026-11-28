@@ -26,9 +26,9 @@ to the start of your agreement.
   in the Energy dashboard.
 - A **historical backfill** on first run, going back to the day your
   agreement started (or two years, whichever is shorter).
-- **Revisions applied.** Origin restates the last day or two once meter
-  data settles; each poll re-reads a trailing window and corrects what
-  changed instead of leaving the first guess in place.
+- **Data is written once.** Each poll re-reads the last few days to pick up
+  late or missing data, but an hour that already has data is never changed,
+  even if Origin later restates it.
 - One `sensor.origin_energy_last_update` timestamp for automations that
   want to know the import ran.
 
@@ -189,16 +189,17 @@ its myEnergy portal (myenergy.ue.com.au). To use it as a fallback, go to
 United Energy**, enter your myEnergy email and password, then the code
 myEnergy sends by email or SMS.
 
-The rule is applied one local day (12:00 am to 11:59 pm) at a time:
+The rule is applied one local day (12:00 am to 11:59 pm) at a time, on
+every update:
 
-- **A day with manual data** (see above): nothing is written, from anywhere.
-- **A day already filled from United Energy**: it stays United Energy's. If
-  Origin's data for that day turns up later, it is not imported.
-- **A day Origin has data for**: Origin's data, as before.
-- **A day Origin has no data for**: United Energy's data, once United Energy
-  has the whole day. A day Origin skipped (it has published later days) is
-  filled straight away; when Origin is simply behind, United Energy is only
-  used once the day is 2 days old, so Origin's late batch normally wins.
+1. **A day with manual data** (see above): nothing is written, from anywhere.
+2. **A day that already has data**, from Origin or United Energy: nothing is
+   changed, ever. Origin's later corrections are not applied, and if Origin's
+   data turns up for a day United Energy filled, it is not imported.
+3. Otherwise **Origin is checked first**; if it has the day, its data is used.
+4. If Origin has nothing, **United Energy is checked**; once the day is over
+   and United Energy has all of it, its data is used.
+5. If neither has the day yet, both are checked again on the next update.
 
 United Energy's hours go into Origin's own consumption statistic, so the
 Energy dashboard sees one series. United Energy gives no prices, so those

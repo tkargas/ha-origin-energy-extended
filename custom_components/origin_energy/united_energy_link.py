@@ -6,10 +6,6 @@ and the session it creates is kept alive here with a request every 45
 minutes. If the session ends anyway (Home Assistant was off for hours, the
 portal logged it out), a repair notice asks for a new sign-in and Origin keeps
 importing on its own meanwhile.
-
-Also stored here: the days filled from United Energy and their hourly values.
-They are kept after signing out, because those days stay United Energy's --
-Origin's data for them is never imported (see ue_fill.py).
 """
 from __future__ import annotations
 
@@ -28,7 +24,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .ue_fill import dump_filled, import_hours, load_filled, market_days
+from .ue_fill import import_hours, market_days
 from .united_energy.api import MyEnergyApi
 from .united_energy.aura import MyEnergyAuraClient
 from .united_energy.auth import SignedIn
@@ -43,7 +39,7 @@ STORAGE_VERSION = 1
 
 
 class UnitedEnergyLink:
-    """One entry's United Energy session and the days filled from it."""
+    """One entry's United Energy session."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.hass = hass
@@ -52,7 +48,6 @@ class UnitedEnergyLink:
             hass, STORAGE_VERSION, f"{DOMAIN}.united_energy.{entry.entry_id}"
         )
         self._data: dict[str, Any] = {}
-        self._filled: dict[date, list[tuple[datetime, float]]] = {}
         self._session: aiohttp.ClientSession | None = None
         self._api: MyEnergyApi | None = None
         self._dead = False
@@ -78,27 +73,14 @@ class UnitedEnergyLink:
         """A session that is believed to still work."""
         return self.signed_in and not self._dead and not self._stopped
 
-    def filled_days(self) -> dict[date, list[tuple[datetime, float]]]:
-        return self._filled
-
     async def async_load(self) -> None:
         """Read what was stored and resume the kept session, if any."""
         self._data = await self._store.async_load() or {}
-        self._filled = load_filled(self._data.get("filled"))
         if self.signed_in:
             await self._async_open_client()
             self._start_keepalive()
 
-    async def async_mark_filled(
-        self, days: dict[date, list[tuple[datetime, float]]]
-    ) -> None:
-        if not days:
-            return
-        self._filled.update(days)
-        await self._async_save()
-
     async def _async_save(self) -> None:
-        self._data["filled"] = dump_filled(self._filled)
         await self._store.async_save(self._data)
 
     # ------------------------------------------------------------------
@@ -131,7 +113,7 @@ class UnitedEnergyLink:
         self._start_keepalive()
 
     async def async_sign_out(self) -> None:
-        """Forget the session. Days already filled stay filled."""
+        """Forget the session. Data already written is not touched."""
         self._stop_keepalive()
         await self._async_close_session()
         for key in ("cookies", "context", "nmi", "company", "signed_in_at"):
@@ -147,7 +129,7 @@ class UnitedEnergyLink:
         await self._async_close_session()
 
     async def async_remove(self) -> None:
-        """Entry removed: delete the stored file too."""
+        """Entry removed: delete the stored session too."""
         await self.async_close()
         await self._store.async_remove()
         ir.async_delete_issue(self.hass, DOMAIN, self._issue_id)

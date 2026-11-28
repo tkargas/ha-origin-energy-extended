@@ -262,7 +262,8 @@ class Store:
                     continue
                 entry = {"start": s.timestamp(), "sum": r["sum"]}
                 if types_ and "state" in types_:
-                    entry["state"] = r["reading"]
+                    # the manual sensor's reading; Origin's own rows keep what was written
+                    entry["state"] = r["reading"] if r["reading"] is not None else r["state"]
                 if types_ and "change" in types_:
                     # like HA: relative to the row before it (the first row ever is its own state)
                     entry["change"] = r["sum"] - ordered[i - 1][1]["sum"] if i else r["state"]
@@ -461,9 +462,8 @@ run(c._async_import_recent())
 new = store.snapshot(OWN)
 check("the skipped day's rows are exactly as they were", {h: r for h, r in new.items() if h.day == 27}, {h: r for h, r in old.items() if h.day == 27})
 check("nothing was written for the skipped day", [w for w in store.writes if w[1].day == 27], [])
-check("other days in the overlap window were refreshed", any(w[1].day in (25, 26, 28, 29) for w in store.writes), True)
-after_skip = [h for h in hours(hr(28, 0), hr(29, 23))]
-check("rows after the skipped day continue from its sum", chained(new, after_skip, origin.wh), True)
+check("days that already had data are not rewritten with Origin's revisions", new, old)
+check("nothing written at all", store.writes, [])
 
 # ---- E: everything covered by manual data ----------------------------------
 print("E. every day already has manual data")
@@ -490,7 +490,7 @@ except UpdateFailed as err:
 check("nothing was written", store.writes, [])
 
 # ---- G: no option: unchanged behaviour --------------------------------------------
-print("G. without a manual statistic everything imports and the overlap still rewrites")
+print("G. without a manual statistic everything imports; hours already written are left alone")
 store = Store()
 origin = FakeOrigin(hr(20, 0), hr(29, 23))
 c = make(store, origin, None)
@@ -498,7 +498,10 @@ run(c._async_backfill())
 check("all days", sorted(store.snapshot(OWN)), day_hours(20, 21, 22, 23, 24, 25, 26, 27, 28, 29))
 store.writes.clear()
 run(c._async_import_recent())
-check("revision overlap rewrote earlier hours", min(w[1] for w in store.writes if w[0] == OWN) < hr(29, 0), True)
+check("re-reading the overlap writes nothing that already exists", store.writes, [])
+origin.last = hr(30, 5)
+run(c._async_import_recent())
+check("only the new hours are written", sorted(w[1] for w in store.writes if w[0] == OWN), hours(hr(30, 0), hr(30, 5)))
 
 # ---- H: the one-time clear -----------------------------------------------------------
 print("H. clear Origin's statistics, then re-import skipping manual days")
@@ -645,14 +648,7 @@ check("entries every day up to the 25th: Origin counts from the 26th", abs(mt.or
 # --------------------------------------------------------------------------
 # 3. United Energy fills the days Origin has no data for
 # --------------------------------------------------------------------------
-from origin_energy.ue_fill import (  # noqa: E402
-    UNITED_ENERGY_WAIT,
-    dump_filled,
-    import_hours,
-    load_filled,
-    market_days,
-    united_energy_due,
-)
+from origin_energy.ue_fill import day_complete, import_hours, market_days  # noqa: E402
 from origin_energy.united_energy.const import MARKET_TZ  # noqa: E402
 from origin_energy.united_energy.nem12 import parse_nem12  # noqa: E402
 
@@ -664,12 +660,8 @@ class FakeLink:
 
     def __init__(self, usable=True, has_days=None):
         self.usable = usable
-        self.filled = {}
         self.asked = []
         self.has_days = has_days  # None = United Energy has every day
-
-    def filled_days(self):
-        return self.filled
 
     async def async_hours_for_days(self, days, tz):
         self.asked.append(sorted(days))
@@ -680,9 +672,6 @@ class FakeLink:
             start = datetime.combine(d, datetime.min.time(), tzinfo=tz).astimezone(UTC)
             out[d] = [(start + timedelta(hours=i), UE_KWH) for i in range(24)]
         return out
-
-    async def async_mark_filled(self, days):
-        self.filled.update(days)
 
 
 def continuous(rows):
@@ -695,11 +684,8 @@ def continuous(rows):
 
 
 print("L. helpers")
-check("due: Origin already past the day -> straight away", united_energy_due(date(2026, 10, 28), UTC, _FakeDt.NOW, hr(29, 1)), True)
-check("due: Origin not past it, under the wait -> not yet", united_energy_due(date(2026, 10, 28), UTC, _FakeDt.NOW, hr(27, 0)), False)
-check("due: Origin not past it, over the wait -> yes", united_energy_due(date(2026, 10, 27), UTC, _FakeDt.NOW, hr(27, 0)), True)
-check("due: today never (not over yet)", united_energy_due(date(2026, 10, 30), UTC, _FakeDt.NOW, hr(30, 9)), False)
-check("wait is 48 hours", UNITED_ENERGY_WAIT, timedelta(hours=48))
+check("day_complete: yesterday", day_complete(date(2026, 10, 29), UTC, _FakeDt.NOW), True)
+check("day_complete: today is not over", day_complete(date(2026, 10, 30), UTC, _FakeDt.NOW), False)
 nem = "100,NEM12,202610300100,UE,\n200,6400000000,E1E2,E1,E1,,M1,KWH,60,\n" \
     "300,20261024," + ",".join(["1.0"] * 24) + ",A,,,20261025010000,\n" \
     "200,6400000000,E1E2,E2,E2,,M1,KWH,60,\n" \
@@ -719,9 +705,6 @@ check("import_hours: null readings are not used", import_hours(parse_nem12(nulls
 check("market_days: AEST day for an AEST day", market_days([date(2026, 10, 24)], aest), (date(2026, 10, 24), date(2026, 10, 24)))
 check("market_days: a UTC day needs two AEST days", market_days([date(2026, 10, 24)], UTC), (date(2026, 10, 24), date(2026, 10, 25)))
 check("market_days: none", market_days([], UTC), None)
-sample = {date(2026, 10, 24): [(hr(24, 0), 0.25), (hr(24, 1), 0.5)]}
-check("filled days survive storage", load_filled(dump_filled(sample)), sample)
-check("stored garbage is ignored", load_filled({"nope": 1, "2026-10-01": "x"}), {})
 check("MARKET_TZ is +10", MARKET_TZ.utcoffset(None), timedelta(hours=10))
 
 print("M. a day Origin skipped is filled from United Energy")
@@ -736,7 +719,6 @@ check("every day 20-29 has rows", sorted(own), day_hours(20, 21, 22, 23, 24, 25,
 check("day 24 is United Energy's", {r["state"] for h, r in own.items() if h.day == 24}, {UE_KWH})
 check("other days are Origin's", all(abs(r["state"] - origin.wh(h) / 1000) < 1e-9 for h, r in own.items() if h.day != 24), True)
 check("sums continuous across the filled day", continuous(own), True)
-check("day 24 recorded as filled", sorted(link.filled), [date(2026, 10, 24)])
 check("United Energy asked only for day 24", link.asked, [[date(2026, 10, 24)]])
 cost = store.snapshot(OWN_COST)
 check("filled hours add nothing to cost", {r["state"] for h, r in cost.items() if h.day == 24}, {0.0})
@@ -751,6 +733,8 @@ run(c._async_import_recent())
 own = store.snapshot(OWN)
 check("day 24 still United Energy's", {r["state"] for h, r in own.items() if h.day == 24}, {UE_KWH})
 check("United Energy not asked again", link.asked, [])
+check("Origin's revised values not applied to days it already had", all(r["state"] != 0.999 for h, r in own.items() if h < hr(30, 0)), True)
+check("nothing rewritten before the new hours", [w for w in store.writes if w[1] < hr(30, 0)], [])
 check("sums still continuous", continuous(own), True)
 check("new hours of day 30 added from Origin", [h for h in own if h >= hr(30, 0)], hours(hr(30, 0), hr(30, 5)))
 
@@ -768,18 +752,22 @@ check("day 26 filled from United Energy", {r["state"] for h, r in own.items() if
 check("United Energy never asked for the manual day", link.asked, [[date(2026, 10, 26)]])
 check("sums continuous", continuous(own), True)
 
-print("P. Origin stalled: only days older than the wait are filled")
+print("P. Origin stalled: finished days are filled from United Energy straight away")
 store = Store()
 origin = FakeOrigin(hr(20, 0), hr(26, 23))  # nothing after the 26th
 link = FakeLink()
 c = make(store, origin, None, united_energy=link)
 run(c._async_backfill())
 own = store.snapshot(OWN)
-check("27th (ended 58 h ago) filled; 28th, 29th and today not", sorted({h.day for h in own if h.day > 26}), [27])
+check("27th-29th filled from United Energy at once; today (not over) not", sorted({h.day for h in own if h.day > 26}), [27, 28, 29])
+origin.last = hr(30, 5)  # Origin catches up, including the days United Energy filled
+origin.wh = lambda h: 999
 store.writes.clear()
 run(c._async_import_recent())
-check("a later poll still waits for the 28th", sorted({h.day for h in store.snapshot(OWN) if h.day > 26}), [27])
-check("sums continuous", continuous(store.snapshot(OWN)), True)
+own = store.snapshot(OWN)
+check("days United Energy filled are not overridden by Origin", {r["state"] for h, r in own.items() if 27 <= h.day <= 29}, {UE_KWH})
+check("today's new hours come from Origin", [h for h in own if h.day == 30], hours(hr(30, 0), hr(30, 5)))
+check("sums continuous", continuous(own), True)
 
 print("Q. United Energy does not have the day yet, then does")
 store = Store()
@@ -789,7 +777,6 @@ link = FakeLink(has_days=set())
 c = make(store, origin, None, united_energy=link)
 run(c._async_backfill())
 check("no rows for day 25 yet", [h for h in store.snapshot(OWN) if h.day == 25], [])
-check("not recorded as filled", link.filled, {})
 link.has_days = None
 run(c._async_import_recent())
 own = store.snapshot(OWN)
@@ -805,11 +792,26 @@ c = make(store, origin, None, united_energy=link)
 run(c._async_backfill())
 check("the gap stays empty", [h for h in store.snapshot(OWN) if h.day == 24], [])
 check("United Energy not asked", link.asked, [])
-link.filled = {date(2026, 10, 24): [(h, UE_KWH) for h in day_hours(24)]}
+link.usable = True  # signed in again later
 run(c._async_import_recent())
 own = store.snapshot(OWN)
-check("...but a day filled earlier is still kept as United Energy's", {r["state"] for h, r in own.items() if h.day == 24}, {UE_KWH})
+check("after signing in, the gap is filled", {r["state"] for h, r in own.items() if h.day == 24}, {UE_KWH})
+check("later days' usage unchanged, only their running sums moved", all(abs(r["state"] - origin.wh(h) / 1000) < 1e-9 for h, r in own.items() if h.day > 24), True)
 check("sums continuous", continuous(own), True)
+
+print("S. Origin had a day, then later reports nothing for it: left alone")
+store = Store()
+origin = FakeOrigin(hr(20, 0), hr(29, 23))
+link = FakeLink()
+c = make(store, origin, None, united_energy=link)
+run(c._async_backfill())
+before = store.snapshot(OWN)
+origin.missing_days = {26}
+store.writes.clear()
+run(c._async_import_recent())
+check("United Energy not asked for a day that has data", link.asked, [])
+check("nothing changed", store.snapshot(OWN), before)
+check("nothing written", store.writes, [])
 
 print()
 if FAILURES:

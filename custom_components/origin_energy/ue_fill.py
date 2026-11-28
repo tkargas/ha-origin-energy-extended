@@ -2,15 +2,17 @@
 
 Origin's usage feed sometimes has holes: a day that never arrives, or a feed
 that stalls for days. The same meter's interval data is also published by the
-distributor, United Energy, on its myEnergy portal. The rule, per local day:
+distributor, United Energy, on its myEnergy portal. The rule, per local day
+(12:00 am to 11:59 pm), checked again on every poll:
 
-1. The manual statistic has data that day -> nothing is written (manual wins).
-2. The day was already filled from United Energy -> its United Energy hours
-   are kept, and Origin's data for that day is never imported, even if it
-   turns up later.
-3. Origin has data for the day -> Origin's data is written, as before.
-4. Origin has no data for the day -> United Energy's data is written, if the
-   day is "due" (see united_energy_due) and United Energy has the whole day.
+1. The manual statistic has data that day -> nothing is written.
+2. The day already has data (from Origin or United Energy) -> nothing is
+   changed. Hours already written keep their values; Origin's later
+   revisions, and Origin's data for a day United Energy filled, are ignored.
+3. Otherwise Origin is checked first, and its data is written if it has any.
+4. If Origin has nothing, United Energy is checked, and its data is written
+   once the day is over and United Energy has all of it.
+5. If neither has it yet, both are checked again next poll.
 
 United Energy's hours are written into Origin's own consumption statistic so
 the Energy dashboard sees one continuous series. United Energy gives no
@@ -26,14 +28,6 @@ from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any
 
 from .united_energy.const import MARKET_TZ
-
-# How long after a day ends United Energy may be used for it while Origin has
-# not yet published anything newer. Origin publishes each day in one batch
-# that can land anywhere up to ~18 hours into the next day, and United Energy
-# usually publishes overnight, so without a wait United Energy would win the
-# race for nearly every day. When Origin has already published a later day,
-# a missing day is a real gap and is filled straight away.
-UNITED_ENERGY_WAIT = timedelta(hours=48)
 
 # A NEM12 hour whose readings are null ("N") is not a reading.
 _NULL_QUALITY = "N"
@@ -62,21 +56,9 @@ def market_days(days: Iterable[date], tz: tzinfo) -> tuple[date, date] | None:
     return first, last
 
 
-def united_energy_due(
-    day: date, tz: tzinfo, now: datetime, origin_watermark: datetime | None
-) -> bool:
-    """Whether a day with no Origin data should now be taken from United Energy.
-
-    Only whole days that have ended. Straight away when Origin has published
-    data past the end of the day (it skipped this one); otherwise once the
-    day is UNITED_ENERGY_WAIT old, in case Origin's batch is just late.
-    """
-    _, end = local_day_bounds(day, tz)
-    if end > now:
-        return False
-    if origin_watermark is not None and origin_watermark >= end:
-        return True
-    return now - end >= UNITED_ENERGY_WAIT
+def day_complete(day: date, tz: tzinfo, now: datetime) -> bool:
+    """Whether a local day has ended (only whole days are taken from United Energy)."""
+    return local_day_bounds(day, tz)[1] <= now
 
 
 def import_hours(
@@ -117,29 +99,4 @@ def import_hours(
                 return None
             total += float(channel.hours[key])
         out.append((hour, round(total, 6)))
-    return out
-
-
-def dump_filled(filled: Mapping[date, list[tuple[datetime, float]]]) -> dict[str, list]:
-    """Filled days in a JSON-safe form for storage."""
-    return {
-        day.isoformat(): [[hour.timestamp(), kwh] for hour, kwh in hours]
-        for day, hours in sorted(filled.items())
-    }
-
-
-def load_filled(raw: Any) -> dict[date, list[tuple[datetime, float]]]:
-    """Filled days back from storage, ignoring anything malformed."""
-    out: dict[date, list[tuple[datetime, float]]] = {}
-    if not isinstance(raw, dict):
-        return out
-    for key, hours in raw.items():
-        try:
-            day = date.fromisoformat(key)
-            out[day] = [
-                (datetime.fromtimestamp(float(ts), tz=timezone.utc), float(kwh))
-                for ts, kwh in hours
-            ]
-        except (TypeError, ValueError):
-            continue
     return out

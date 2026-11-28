@@ -79,7 +79,7 @@ from .manual_days import (
     last_reading_change,
     local_day,
 )
-from .ue_fill import united_energy_due
+from .ue_fill import day_complete
 
 if TYPE_CHECKING:
     from .united_energy_link import UnitedEnergyLink
@@ -182,17 +182,17 @@ class _ImportCursor:
     cost_sum: float = 0.0
     last_start: datetime | None = None
     written: int = 0
-    # Local days that already have manual data: Origin's hours on those days
-    # are not written. `existing` holds the sums of rows this series already
-    # has inside the import range, so that when a skipped hour has one the
-    # running sums carry on from it rather than from before it.
+    # Local days that already have manual data: nothing is written on those
+    # days. `existing` holds the rows this series already has in the import
+    # range as start -> (kWh, $, kWh sum, $ sum): those hours are never
+    # changed, and the running sums carry on from them.
     skip_days: frozenset[date] = frozenset()
     skip_tz: tzinfo | None = None
-    existing: dict[datetime, tuple[float, float]] = field(default_factory=dict)
+    existing: dict[datetime, tuple[float, float, float, float]] = field(
+        default_factory=dict
+    )
     skipped: int = 0
-    # How far Origin says its data reaches, and the days filled from United
-    # Energy during this import.
-    origin_watermark: datetime | None = None
+    # Days filled from United Energy during this import.
     from_united_energy: int = 0
 
 
@@ -653,16 +653,24 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             rows.get(statistic_id), self.timezone
         )
         cursor.skip_tz = self.timezone
-        if not cursor.skip_days:
-            return
+        if cursor.skip_days:
+            _LOGGER.debug(
+                "Origin Energy: skipping %d day(s) with manual data in %s..%s",
+                len(cursor.skip_days),
+                start,
+                end,
+            )
 
-        _LOGGER.debug(
-            "Origin Energy: skipping %d day(s) with manual data in %s..%s",
-            len(cursor.skip_days),
-            start,
-            end,
-        )
-        own = await instance.async_add_executor_job(
+    async def _async_load_existing(
+        self, start: datetime, end: datetime, cursor: _ImportCursor
+    ) -> None:
+        """Read the rows this series already has in the days `start`..`end` touches.
+
+        An hour that already has a row is never changed: its usage and cost
+        stay exactly as first written, whichever source they came from.
+        """
+        first, last_instant = expand_to_local_days(start, end, self.timezone)
+        own = await get_instance(self.hass).async_add_executor_job(
             statistics_during_period,
             self.hass,
             first,
@@ -670,19 +678,21 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             {self.consumption_statistic_id, self.cost_statistic_id},
             "hour",
             None,
-            {"sum"},
+            {"state", "sum"},
         )
         cost_by_start = {
-            row["start"]: float(row["sum"])
+            row["start"]: (float(row.get("state") or 0.0), float(row["sum"]))
             for row in own.get(self.cost_statistic_id) or []
         }
-        cursor.existing = {
-            dt_util.utc_from_timestamp(row["start"]): (
+        cursor.existing = {}
+        for row in own.get(self.consumption_statistic_id) or []:
+            cost_state, cost_sum = cost_by_start.get(row["start"], (0.0, cursor.cost_sum))
+            cursor.existing[dt_util.utc_from_timestamp(row["start"])] = (
+                float(row.get("state") or 0.0),
+                cost_state,
                 float(row["sum"]),
-                cost_by_start.get(row["start"], cursor.cost_sum),
+                cost_sum,
             )
-            for row in own.get(self.consumption_statistic_id) or []
-        }
 
     async def _async_meter_total(self) -> MeterTotal | None:
         """The manual statistic's reading plus the usage recorded since it moved.
@@ -807,6 +817,7 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         and lets the Energy dashboard fill in progressively.
         """
         await self._async_prepare_manual_days(start, end, cursor)
+        await self._async_load_existing(start, end, cursor)
         window = timedelta(days=chunk_days(self.time_unit))
         window_start = start
         pending: list[tuple[datetime, float, float]] = []
@@ -820,11 +831,6 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 self.agreement_id, window_start, window_end, self.time_unit
             )
             pending.extend(self._usable_points(result))
-            if result.last_reading_date is not None and (
-                cursor.origin_watermark is None
-                or result.last_reading_date > cursor.origin_watermark
-            ):
-                cursor.origin_watermark = result.last_reading_date
 
             window_start = window_end
             # Every day before the one this window ends in has now been
@@ -895,14 +901,18 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
     ) -> list[tuple[datetime, float, float]]:
         """Write the local days first_day..stop_day (exclusive). Returns the rest of `pending`.
 
-        Per day, in this order (see ue_fill.py):
-          * a day with manual data is not written at all;
-          * a day already filled from United Energy is written from its
-            stored United Energy hours -- Origin's data for it is ignored --
-            so the running sums after it stay continuous;
-          * a day Origin has data for is written from Origin;
-          * a day Origin has nothing for is written from United Energy, when
-            linked, once the day is due and United Energy has all of it.
+        Per local day (see ue_fill.py):
+          * a day with manual data: nothing is written;
+          * an hour that already has a row is never changed, whichever source
+            wrote it -- Origin's later revisions are not applied either;
+          * hours with no row are added from Origin;
+          * a day with no rows at all and nothing from Origin is taken from
+            United Energy, when signed in, once the day is over and United
+            Energy has all of it. Until one of them has it, both are checked
+            again on every poll.
+        The only thing ever rewritten is the running sum of rows after a gap
+        that has just been filled, so totals after it stay right; the usage
+        recorded for those hours is not changed.
         """
         tz = self.timezone
         by_day: dict[date, list[tuple[datetime, float, float]]] = {}
@@ -922,8 +932,14 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         if not days:
             return rest
 
+        wanted_days = set(days)
+        kept_by_day: dict[date, dict[datetime, tuple[float, float, float, float]]] = {}
+        for start, row in cursor.existing.items():
+            day = local_day(start, tz)
+            if day in wanted_days:
+                kept_by_day.setdefault(day, {})[start] = row
+
         link = self.united_energy
-        filled = link.filled_days() if link is not None else {}
         new_fill: dict[date, list[tuple[datetime, float]]] = {}
         if self._united_energy_usable():
             now = dt_util.utcnow()
@@ -931,16 +947,15 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 d
                 for d in days
                 if d not in cursor.skip_days
-                and d not in filled
+                and not kept_by_day.get(d)
                 and not by_day.get(d)
-                and united_energy_due(d, tz, now, cursor.origin_watermark)
+                and day_complete(d, tz, now)
             ]
             if wanted:
                 assert link is not None
                 new_fill = await link.async_hours_for_days(wanted, tz)
 
-        # United Energy hours carry no price, and hours from before the import
-        # range are already in the series.
+        # Hours from before the import range are already in the series.
         first_hour = import_start.replace(minute=0, second=0, microsecond=0)
         consumption_stats: list[StatisticData] = []
         cost_stats: list[StatisticData] = []
@@ -953,40 +968,62 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 self._carry_existing_sums(day, cursor)
                 cursor.skipped += len(origin_points)
                 continue
-            if day in filled or day in new_fill:
-                hours = filled.get(day) or new_fill[day]
-                points = [(h, kwh, 0.0) for h, kwh in hours if h >= first_hour]
-                cursor.skipped += len(origin_points)
-                if day in new_fill:
-                    cursor.from_united_energy += 1
-            else:
-                points = origin_points
 
-            day_consumption, day_cost = self._accumulate(points, cursor)
-            consumption_stats.extend(day_consumption)
-            cost_stats.extend(day_cost)
+            kept = kept_by_day.get(day, {})
+            if day in new_fill:
+                # United Energy gives no prices: these hours add no cost.
+                points = [(h, kwh, 0.0) for h, kwh in new_fill[day] if h >= first_hour]
+                cursor.from_united_energy += 1
+            else:
+                points = [(h, row[0], row[1]) for h, row in kept.items()]
+                for point in origin_points:
+                    if point[0] in kept:
+                        cursor.skipped += 1  # already has data: left alone
+                    else:
+                        points.append(point)
+                points.sort(key=lambda item: item[0])
+
+            for start, consumption_kwh, cost_dollars in points:
+                # Skips both the boundary point shared with the previous
+                # window and anything already imported.
+                if cursor.last_start is not None and start <= cursor.last_start:
+                    continue
+                cursor.consumption_sum += consumption_kwh
+                cursor.cost_sum += cost_dollars
+                cursor.last_start = start
+                old = kept.get(start)
+                if (
+                    old is not None
+                    and abs(old[2] - cursor.consumption_sum) < 1e-6
+                    and abs(old[3] - cursor.cost_sum) < 1e-6
+                ):
+                    continue  # an existing row that needs nothing at all
+                consumption_stats.append(
+                    StatisticData(
+                        start=start, state=consumption_kwh, sum=cursor.consumption_sum
+                    )
+                )
+                cost_stats.append(
+                    StatisticData(start=start, state=cost_dollars, sum=cursor.cost_sum)
+                )
 
         if consumption_stats:
             consumption_metadata, cost_metadata = self._statistic_metadata()
             async_add_external_statistics(self.hass, consumption_metadata, consumption_stats)
             async_add_external_statistics(self.hass, cost_metadata, cost_stats)
             cursor.written += len(consumption_stats)
-        if new_fill:
-            assert link is not None
-            # Recorded only once written: from now on these days are United
-            # Energy's, and Origin's data for them is never imported.
-            await link.async_mark_filled(new_fill)
         return rest
 
     def _carry_existing_sums(self, day: date, cursor: _ImportCursor) -> None:
         """Continue the running sums from this series' last existing row in `day`."""
         kept = [
-            (start, sums)
-            for start, sums in cursor.existing.items()
+            (start, row)
+            for start, row in cursor.existing.items()
             if local_day(start, self.timezone) == day
         ]
         if kept:
-            cursor.consumption_sum, cursor.cost_sum = max(kept)[1]
+            row = max(kept)[1]
+            cursor.consumption_sum, cursor.cost_sum = row[2], row[3]
 
     @staticmethod
     def _accumulate(
