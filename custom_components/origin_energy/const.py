@@ -59,6 +59,13 @@ CONF_UPDATE_INTERVAL_HOURS = "update_interval_hours"
 # added. It is only ever read, never written. Also an option, not data, so it
 # can be changed from the Configure dialog at any time.
 CONF_MANUAL_STATISTIC_ID = "manual_statistic_id"
+# "auto" (default): import from Origin, falling back to United Energy, on
+# every poll. "manual": nothing is imported automatically; a day is pulled in
+# from Origin or United Energy only when one of the import buttons is pressed,
+# and replaces whatever that day had.
+CONF_IMPORT_MODE = "import_mode"
+IMPORT_MODE_AUTO = "auto"
+IMPORT_MODE_MANUAL = "manual"
 # Not stored: a tick-box in the options dialog that clears Origin's own
 # statistics so they are re-imported, skipping days with manual data.
 CONF_RESET_STATISTICS = "reset_origin_statistics"

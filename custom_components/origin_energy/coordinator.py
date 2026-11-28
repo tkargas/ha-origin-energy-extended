@@ -34,7 +34,7 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -58,6 +58,7 @@ from .auth import (
 from .const import (
     CONF_AGREEMENT_ID,
     CONF_BACKFILL_COMPLETE,
+    CONF_IMPORT_MODE,
     CONF_MANUAL_STATISTIC_ID,
     CONF_SESSION_COOKIE,
     CONF_TIME_UNIT,
@@ -67,6 +68,7 @@ from .const import (
     DEFAULT_UPDATE_INTERVAL_HOURS,
     DOMAIN,
     FIRST_RUN_HISTORY_DAYS,
+    IMPORT_MODE_MANUAL,
     MAX_UPDATE_INTERVAL_HOURS,
     MIN_UPDATE_INTERVAL_HOURS,
     OVERLAP_DAYS,
@@ -79,7 +81,7 @@ from .manual_days import (
     last_reading_change,
     local_day,
 )
-from .ue_fill import day_complete
+from .ue_fill import day_complete, local_day_bounds
 
 if TYPE_CHECKING:
     from .united_energy_link import UnitedEnergyLink
@@ -227,6 +229,10 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             config_entry.options, CONF_MANUAL_STATISTIC_ID
         )
         self._backfill_task: asyncio.Task[None] | None = None
+        self.manual_mode = self._configured_manual_mode()
+        # The day the import buttons pull in (Manual mode); set by the date
+        # entity, which restores it across restarts. Defaults to yesterday.
+        self.import_day: date = dt_util.now(self.timezone).date() - timedelta(days=1)
         # Set up by async_setup_entry: the optional United Energy fallback
         # for days Origin has no data for (see ue_fill.py).
         self.united_energy: UnitedEnergyLink | None = None
@@ -254,6 +260,24 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             interval,
         )
         self.update_interval = interval
+        return True
+
+    def _configured_manual_mode(self) -> bool:
+        return self.config_entry.options.get(CONF_IMPORT_MODE) == IMPORT_MODE_MANUAL
+
+    async def async_adopt_import_mode(self) -> bool:
+        """Take up a newly-chosen Auto/Manual mode. True if it changed."""
+        manual = self._configured_manual_mode()
+        if manual == self.manual_mode:
+            return False
+        _LOGGER.debug("Origin Energy import mode is now %s", "manual" if manual else "auto")
+        self.manual_mode = manual
+        if manual and self._backfill_task is not None:
+            # Manual means nothing is pulled in automatically, history included.
+            self._backfill_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._backfill_task
+            self._backfill_task = None
         return True
 
     def async_adopt_manual_statistic(self) -> bool:
@@ -393,7 +417,12 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         await self._async_api()
 
         meter_total = None
-        if self.config_entry.data.get(CONF_BACKFILL_COMPLETE):
+        if self.manual_mode:
+            # Nothing is imported automatically: days come in only from the
+            # import buttons. The meter total only reads statistics.
+            with suppress(Exception):
+                meter_total = await self._async_meter_total()
+        elif self.config_entry.data.get(CONF_BACKFILL_COMPLETE):
             try:
                 async with self._import_lock:
                     await self._async_import_recent()
@@ -693,6 +722,134 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                 float(row["sum"]),
                 cost_sum,
             )
+
+    # ------------------------------------------------------------------
+    # Manual mode: replace one day from a chosen source
+    # ------------------------------------------------------------------
+
+    async def async_import_day(self, day: date, source: str) -> int:
+        """Replace a whole local day with Origin's or United Energy's data.
+
+        Used by the import buttons. Unlike the automatic import this does
+        overwrite: every hour of the day takes the chosen source's value (an
+        hour the source does not report becomes 0), and the running sums of
+        every later row are recomputed so the totals after it stay right.
+        The source must have the whole day, so a day is never replaced with
+        part of one. Returns the number of hours written.
+        """
+        tz = self.timezone
+        start, end = local_day_bounds(day, tz)
+        if end > dt_util.utcnow():
+            raise HomeAssistantError(f"{day} is not over yet")
+
+        if source == "origin":
+            try:
+                api = await self._async_api()
+                result = await api.async_get_usage(
+                    self.agreement_id, start, end, self.time_unit
+                )
+            except (ConfigEntryAuthFailed, UpdateFailed, OriginEnergyApiError) as err:
+                raise HomeAssistantError(f"Could not read Origin's data: {err}") from err
+            except (aiohttp.ClientError, TimeoutError) as err:
+                raise HomeAssistantError(f"Could not reach Origin Energy: {err}") from err
+            points = [p for p in self._usable_points(result) if local_day(p[0], tz) == day]
+            if not self._has_every_hour(day, {p[0] for p in points}):
+                raise HomeAssistantError(
+                    f"Origin does not have all of {day} (it has {len(points)} hour(s)); "
+                    "nothing was changed"
+                )
+        elif source == "united_energy":
+            link = self.united_energy
+            if link is None or not link.usable:
+                raise HomeAssistantError(
+                    "Not signed in to United Energy. Sign in from Origin Energy > "
+                    "Configure > Sign in to United Energy"
+                )
+            hours = await link.async_fetch_day(day, tz)
+            if hours is None:
+                raise HomeAssistantError(
+                    f"United Energy does not have all of {day}; nothing was changed"
+                )
+            # United Energy gives no prices.
+            points = [(h, kwh, 0.0) for h, kwh in hours]
+        else:
+            raise HomeAssistantError(f"Unknown source {source}")
+
+        async with self._import_lock:
+            await self._async_replace_day(start, end, points)
+        _LOGGER.info("Origin Energy: replaced %s with %s data", day, source)
+        self.hass.async_create_task(self.async_request_refresh())
+        return len(points)
+
+    def _has_every_hour(self, day: date, hours: set[datetime]) -> bool:
+        """Whether every hour of a local day is present.
+
+        With DAILY data Origin gives one point per day, so any point counts.
+        """
+        if self.time_unit not in ("HOURLY", "HALF_HOURLY"):
+            return bool(hours)
+        start, end = local_day_bounds(day, self.timezone)
+        hour = start
+        while hour < end:
+            if hour not in hours:
+                return False
+            hour += timedelta(hours=1)
+        return True
+
+    async def _async_replace_day(
+        self,
+        start: datetime,
+        end: datetime,
+        points: list[tuple[datetime, float, float]],
+    ) -> None:
+        """Write `points` as the whole of `start`..`end` and re-sum everything after."""
+        instance = get_instance(self.hass)
+        ids = {self.consumption_statistic_id, self.cost_statistic_id}
+        before = await instance.async_add_executor_job(
+            statistics_during_period,
+            self.hass, EARLIEST_STATISTIC, start, ids, "hour", None, {"sum"},
+        )
+        cursor = _ImportCursor()
+        rows = before.get(self.consumption_statistic_id) or []
+        if rows:
+            cursor.consumption_sum = float(rows[-1]["sum"])
+        rows = before.get(self.cost_statistic_id) or []
+        if rows:
+            cursor.cost_sum = float(rows[-1]["sum"])
+
+        after = await instance.async_add_executor_job(
+            statistics_during_period,
+            self.hass, start, None, ids, "hour", None, {"state", "sum"},
+        )
+        cost_by_start = {
+            row["start"]: float(row.get("state") or 0.0)
+            for row in after.get(self.cost_statistic_id) or []
+        }
+        new_starts = {p[0] for p in points}
+        merged = list(points)
+        for row in after.get(self.consumption_statistic_id) or []:
+            moment = dt_util.utc_from_timestamp(row["start"])
+            if moment in new_starts:
+                continue
+            if moment < end:
+                # An hour of this day the source did not report: the day is
+                # replaced whole, so it no longer counts.
+                merged.append((moment, 0.0, 0.0))
+            else:
+                merged.append(
+                    (
+                        moment,
+                        float(row.get("state") or 0.0),
+                        cost_by_start.get(row["start"], 0.0),
+                    )
+                )
+        merged.sort(key=lambda item: item[0])
+
+        consumption_stats, cost_stats = self._accumulate(merged, cursor)
+        if consumption_stats:
+            consumption_metadata, cost_metadata = self._statistic_metadata()
+            async_add_external_statistics(self.hass, consumption_metadata, consumption_stats)
+            async_add_external_statistics(self.hass, cost_metadata, cost_stats)
 
     async def _async_meter_total(self) -> MeterTotal | None:
         """The manual statistic's reading plus the usage recorded since it moved.

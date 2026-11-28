@@ -61,6 +61,10 @@ class ConfigEntryAuthFailed(Exception):
     pass
 
 
+class HomeAssistantError(Exception):
+    pass
+
+
 class _DataUpdateCoordinator:
     def __class_getitem__(cls, item):
         return cls
@@ -103,7 +107,7 @@ def install_stubs():
     _stub("homeassistant.config_entries", ConfigEntry=_DataUpdateCoordinator)
     _stub("homeassistant.const")
     _stub("homeassistant.core")
-    _stub("homeassistant.exceptions", ConfigEntryAuthFailed=ConfigEntryAuthFailed)
+    _stub("homeassistant.exceptions", ConfigEntryAuthFailed=ConfigEntryAuthFailed, HomeAssistantError=HomeAssistantError)
     _stub("homeassistant.helpers")
     _stub("homeassistant.helpers.aiohttp_client")
     # Only imported for the United Energy link, which these tests replace.
@@ -352,6 +356,7 @@ def make(store, origin, manual_id=None, tz=UTC, united_energy=None):
     c._manual_statistic_id = manual_id
     c._backfill_task = None
     c.united_energy = united_energy
+    c.manual_mode = False
     c._import_lock = asyncio.Lock()
     c.backfill_started = 0
     c.async_request_refresh = lambda: None
@@ -663,6 +668,10 @@ class FakeLink:
         self.asked = []
         self.has_days = has_days  # None = United Energy has every day
 
+    async def async_fetch_day(self, day, tz):
+        got = await self.async_hours_for_days([day], tz)
+        return got.get(day)
+
     async def async_hours_for_days(self, days, tz):
         self.asked.append(sorted(days))
         out = {}
@@ -812,6 +821,52 @@ run(c._async_import_recent())
 check("United Energy not asked for a day that has data", link.asked, [])
 check("nothing changed", store.snapshot(OWN), before)
 check("nothing written", store.writes, [])
+
+print("U. Manual mode: a button replaces the whole day and re-sums the days after")
+store = Store()
+origin = FakeOrigin(hr(20, 0), hr(27, 0))  # the Friday case: only 12-1am of the 27th
+c0 = make(store, origin, None)
+run(c0._async_backfill())
+origin.last = hr(29, 23)
+link = FakeLink()
+c = make(store, origin, None, united_energy=link)
+c.manual_mode = True
+n = run(c.async_import_day(date(2026, 10, 27), "united_energy"))
+own = store.snapshot(OWN)
+check("24 hours written", n, 24)
+check("the whole 27th is United Energy's, including 12-1am", {r["state"] for h, r in own.items() if h.day == 27}, {UE_KWH})
+check("days before untouched", all(abs(r["state"] - origin.wh(h) / 1000) < 1e-9 for h, r in own.items() if h.day < 27), True)
+check("sums continuous", continuous(own), True)
+n = run(c.async_import_day(date(2026, 10, 27), "origin"))
+own = store.snapshot(OWN)
+check("Origin button: the whole 27th is now Origin's", all(abs(r["state"] - origin.wh(h) / 1000) < 1e-9 for h, r in own.items() if h.day == 27), True)
+check("Origin button: cost comes back", all(r["state"] == 0.3 for h, r in store.snapshot(OWN_COST).items() if h.day == 27), True)
+check("sums continuous", continuous(own), True)
+# replacing a day in the middle re-sums everything after it
+run(c.async_import_day(date(2026, 10, 28), "origin"))
+run(c.async_import_day(date(2026, 10, 25), "united_energy"))
+own = store.snapshot(OWN)
+check("a middle day replaced", {r["state"] for h, r in own.items() if h.day == 25}, {UE_KWH})
+check("later days keep their usage", all(abs(r["state"] - origin.wh(h) / 1000) < 1e-9 for h, r in own.items() if h.day in (26, 27, 28)), True)
+check("and their totals follow on", continuous(own), True)
+origin.missing_days = {29}
+try:
+    run(c.async_import_day(date(2026, 10, 29), "origin"))
+    check("Origin without the day: refused", "accepted", "HomeAssistantError")
+except HomeAssistantError:
+    check("Origin without the day: refused", "HomeAssistantError", "HomeAssistantError")
+check("...and nothing written for it", [h for h in store.snapshot(OWN) if h.day == 29], [])
+try:
+    run(c.async_import_day(date(2026, 10, 30), "united_energy"))
+    check("today: refused", "accepted", "HomeAssistantError")
+except HomeAssistantError:
+    check("today: refused", "HomeAssistantError", "HomeAssistantError")
+link.usable = False
+try:
+    run(c.async_import_day(date(2026, 10, 29), "united_energy"))
+    check("not signed in: refused", "accepted", "HomeAssistantError")
+except HomeAssistantError:
+    check("not signed in: refused", "HomeAssistantError", "HomeAssistantError")
 
 print()
 if FAILURES:

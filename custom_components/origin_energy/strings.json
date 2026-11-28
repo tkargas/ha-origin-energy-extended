@@ -32,7 +32,7 @@
       "init": {
         "title": "Origin Energy options",
         "menu_options": {
-          "settings": "Import settings (update interval, manual statistic)",
+          "settings": "Import settings (Auto/Manual, update interval, manual statistic)",
           "ue_sign_in": "Sign in to United Energy (fills days Origin has no data for)",
           "ue_sign_out": "Sign out of United Energy"
         }
@@ -41,11 +41,13 @@
         "title": "Origin Energy options",
         "description": "Origin publishes each day's usage in a single overnight batch, but the time it lands moves around by several hours. Polling more often than once a day means a late batch is still picked up the same day.\n\nEach poll is a single request, and re-reading a day that was already imported is harmless — hours that already have data are never changed.",
         "data": {
+          "import_mode": "Import mode",
           "update_interval_hours": "Update interval (hours)",
           "manual_statistic_id": "Manual statistic (optional)",
           "reset_origin_statistics": "Clear Origin's imported data now and re-import, skipping manual days (one time)"
         },
         "data_description": {
+          "import_mode": "Auto: every update imports from Origin, and fills days Origin has no data for from United Energy (if signed in); data already imported is never changed. Manual: nothing is imported automatically. Pick a day on the \"Day to import\" entity and press \"Import day from Origin\" or \"Import day from United Energy\"; that replaces the whole day with the chosen source's data.",
           "update_interval_hours": "How often to check Origin for new usage data. Default is 4 hours; 24 restores the original once-a-day behaviour.",
           "manual_statistic_id": "The id of a statistic that holds your hand-entered readings for this meter, e.g. sensor.electricity_meter_total (see Developer tools > Statistics). For any day on which it recorded usage, nothing from Origin is added; every other day is added from Origin as normal. It is only read, never changed. Leave blank to import everything.",
           "reset_origin_statistics": "Use this if Origin's data and your manual data both show for the same days (double counted). It deletes Origin Energy's imported consumption and cost statistics, then re-imports everything from Origin except days on which your manual statistic has data. Your manual statistic is never touched. It resets to off afterwards."
@@ -111,6 +113,19 @@
       },
       "meter_total": {
         "name": "Electricity meter total"
+      }
+    },
+    "button": {
+      "import_origin": {
+        "name": "Import day from Origin"
+      },
+      "import_united_energy": {
+        "name": "Import day from United Energy"
+      }
+    },
+    "date": {
+      "import_date": {
+        "name": "Day to import"
       }
     }
   },

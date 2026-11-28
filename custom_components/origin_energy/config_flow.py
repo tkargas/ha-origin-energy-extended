@@ -51,6 +51,7 @@ from .auth import (
 from .const import (
     AUTH_DOMAIN,
     CONF_AGREEMENT_ID,
+    CONF_IMPORT_MODE,
     CONF_MANUAL_STATISTIC_ID,
     CONF_RESET_STATISTICS,
     CONF_SESSION_COOKIE,
@@ -60,6 +61,8 @@ from .const import (
     DEFAULT_TIMEZONE,
     DEFAULT_UPDATE_INTERVAL_HOURS,
     DOMAIN,
+    IMPORT_MODE_AUTO,
+    IMPORT_MODE_MANUAL,
     MAX_UPDATE_INTERVAL_HOURS,
     MIN_UPDATE_INTERVAL_HOURS,
 )
@@ -294,6 +297,7 @@ class OriginEnergyOptionsFlow(OptionsFlow):
                     errors[CONF_RESET_STATISTICS] = "reset_not_loaded"
             if not errors:
                 data: dict[str, Any] = {
+                    CONF_IMPORT_MODE: user_input.get(CONF_IMPORT_MODE, IMPORT_MODE_AUTO),
                     # The number selector hands back a float; storing the
                     # int keeps the stored options readable and avoids
                     # 4.0 != 4 comparing unequal against the default.
@@ -329,6 +333,20 @@ class OriginEnergyOptionsFlow(OptionsFlow):
             step_id="settings",
             data_schema=vol.Schema(
                 {
+                    vol.Required(
+                        CONF_IMPORT_MODE,
+                        default=self.config_entry.options.get(
+                            CONF_IMPORT_MODE, IMPORT_MODE_AUTO
+                        ),
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=[
+                                SelectOptionDict(value=IMPORT_MODE_AUTO, label="Auto"),
+                                SelectOptionDict(value=IMPORT_MODE_MANUAL, label="Manual"),
+                            ],
+                            mode=SelectSelectorMode.LIST,
+                        )
+                    ),
                     vol.Required(
                         CONF_UPDATE_INTERVAL_HOURS, default=current
                     ): NumberSelector(

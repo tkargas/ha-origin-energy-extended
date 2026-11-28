@@ -220,6 +220,33 @@ days add nothing to the cost statistic.
   [ha-citipower-myenergy](https://github.com/markesss/ha-citipower-myenergy)
   (MIT).
 
+### Auto or Manual import
+
+**Settings → Devices & services → Origin Energy → Configure → Import
+settings → Import mode**:
+
+- **Auto** (default): every update imports from Origin, and fills days Origin
+  has no data for from United Energy (if signed in), as described above. Data
+  already imported is never changed.
+- **Manual**: nothing is imported automatically. Three entities become
+  available on the Origin Energy device:
+  - **Day to import** (`date.origin_energy_day_to_import`): the day to pull
+    in. It defaults to yesterday and is remembered across restarts.
+  - **Import day from Origin** and **Import day from United Energy**: press
+    one to replace that **whole day** with the chosen source's data, even if
+    the day already had data. Every later hour keeps its usage; only the
+    running totals after the day are recomputed so the Energy dashboard stays
+    right.
+
+  A button only replaces the day when the source has all of it; otherwise
+  nothing is changed and Home Assistant shows why (not over yet, the source
+  doesn't have every hour, not signed in to United Energy). United Energy
+  has no prices, so a day taken from it has no cost; taking it from Origin
+  brings the cost back.
+
+The buttons ignore the manual statistic: pressing one is an explicit choice.
+In Auto mode they are shown as unavailable.
+
 ### Seeing a meter total
 
 The integration adds a sensor, **Electricity meter total**

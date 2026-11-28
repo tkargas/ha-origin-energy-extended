@@ -18,6 +18,7 @@ from typing import Any
 import aiohttp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
@@ -227,6 +228,36 @@ class UnitedEnergyLink:
             else:
                 _LOGGER.debug("United Energy does not have all of %s yet", day)
         return found
+
+    async def async_fetch_day(
+        self, day: date, tz: tzinfo
+    ) -> list[tuple[datetime, float]] | None:
+        """United Energy's hours for one local day; None if it lacks any of it.
+
+        For the Manual-mode import button: failures are raised with a reason
+        the button can show, rather than left for a later poll.
+        """
+        if not self.usable or self._api is None:
+            raise HomeAssistantError("Not signed in to United Energy")
+        span = market_days([day], tz)
+        assert span is not None
+        nmi = self.nmi
+        try:
+            company = self._data.get("company") or ""
+            if not company:
+                company = (await self._api.async_account_info(nmi)).company
+                self._data["company"] = company
+            channels = await self._api.async_meter_data(nmi, company, span[0], span[1])
+        except MyEnergyAuthError as err:
+            self._mark_dead()
+            raise HomeAssistantError(
+                "The United Energy session has ended. Sign in again from "
+                "Origin Energy > Configure > Sign in to United Energy"
+            ) from err
+        except MyEnergyError as err:
+            raise HomeAssistantError(f"Could not read United Energy data: {err}") from err
+        self._last_contact = dt_util.utcnow()
+        return import_hours(channels, day, tz)
 
     # ------------------------------------------------------------------
     # Keep-alive

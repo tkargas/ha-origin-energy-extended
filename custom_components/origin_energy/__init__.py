@@ -6,7 +6,7 @@ from homeassistant.core import HomeAssistant
 from .coordinator import OriginEnergyConfigEntry, OriginEnergyCoordinator
 from .united_energy_link import UnitedEnergyLink
 
-PLATFORMS = ["sensor"]
+PLATFORMS = ["sensor", "button", "date"]
 
 
 async def _async_entry_updated(
@@ -27,7 +27,8 @@ async def _async_entry_updated(
     coordinator = entry.runtime_data
     interval_changed = coordinator.async_adopt_update_interval()
     manual_changed = coordinator.async_adopt_manual_statistic()
-    if interval_changed or manual_changed:
+    mode_changed = await coordinator.async_adopt_import_mode()
+    if interval_changed or manual_changed or mode_changed:
         await coordinator.async_request_refresh()
 
 
