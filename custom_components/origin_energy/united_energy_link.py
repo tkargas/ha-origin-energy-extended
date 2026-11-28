@@ -30,7 +30,7 @@ from .united_energy.api import MyEnergyApi
 from .united_energy.aura import MyEnergyAuraClient
 from .united_energy.auth import SignedIn
 from .united_energy.const import KEEPALIVE_INTERVAL, KEEPALIVE_RETRY
-from .united_energy.exceptions import MyEnergyAuthError, MyEnergyError
+from .united_energy.exceptions import MyEnergyApiError, MyEnergyAuthError, MyEnergyError
 from .united_energy.portal import AuraContext
 from .united_energy.tls import async_create_session
 
@@ -190,6 +190,32 @@ class UnitedEnergyLink:
     # Data
     # ------------------------------------------------------------------
 
+    async def _async_channels(
+        self, first: date, last: date
+    ) -> tuple[dict[str, Any], date | None]:
+        """Meter data covering market days first..last, and where the portal says data ends.
+
+        Asks for one day more than needed: the portal has been seen to
+        return nothing for the last day asked for (27 Nov came back empty
+        for a 26-27 Nov request although the portal showed it), so the end
+        date may not be inclusive. If the portal refuses the extra day (not
+        available yet), the exact range is asked for instead.
+        """
+        assert self._api is not None
+        nmi = self.nmi
+        account = await self._api.async_account_info(nmi)
+        company = account.company or self._data.get("company") or ""
+        self._data["company"] = company
+        try:
+            channels = await self._api.async_meter_data(
+                nmi, company, first, last + timedelta(days=1)
+            )
+        except MyEnergyApiError as err:
+            _LOGGER.debug("United Energy refused one extra day (%s); asking for %s to %s", err, first, last)
+            channels = await self._api.async_meter_data(nmi, company, first, last)
+        self._last_contact = dt_util.utcnow()
+        return channels, account.end
+
     async def async_hours_for_days(
         self, days: Iterable[date], tz: tzinfo
     ) -> dict[date, list[tuple[datetime, float]]]:
@@ -205,20 +231,14 @@ class UnitedEnergyLink:
         span = market_days(days, tz)
         if span is None:
             return {}
-        nmi = self.nmi
         try:
-            company = self._data.get("company") or ""
-            if not company:
-                company = (await self._api.async_account_info(nmi)).company
-                self._data["company"] = company
-            channels = await self._api.async_meter_data(nmi, company, span[0], span[1])
+            channels, _ = await self._async_channels(span[0], span[1])
         except MyEnergyAuthError:
             self._mark_dead()
             return {}
         except MyEnergyError as err:
             _LOGGER.warning("Could not read United Energy data, will retry: %s", err)
             return {}
-        self._last_contact = dt_util.utcnow()
 
         found: dict[date, list[tuple[datetime, float]]] = {}
         for day in days:
@@ -241,13 +261,8 @@ class UnitedEnergyLink:
             raise HomeAssistantError("Not signed in to United Energy")
         span = market_days([day], tz)
         assert span is not None
-        nmi = self.nmi
         try:
-            company = self._data.get("company") or ""
-            if not company:
-                company = (await self._api.async_account_info(nmi)).company
-                self._data["company"] = company
-            channels = await self._api.async_meter_data(nmi, company, span[0], span[1])
+            channels, available_to = await self._async_channels(span[0], span[1])
         except MyEnergyAuthError as err:
             self._mark_dead()
             raise HomeAssistantError(
@@ -256,10 +271,11 @@ class UnitedEnergyLink:
             ) from err
         except MyEnergyError as err:
             raise HomeAssistantError(f"Could not read United Energy data: {err}") from err
-        self._last_contact = dt_util.utcnow()
         hours = import_hours(channels, day, tz)
         if hours is None:
             reason = describe_missing(channels, day, tz)
+            if available_to is not None:
+                reason += f"; the portal says data is available to {available_to}"
             _LOGGER.warning(
                 "United Energy data for %s (asked for %s to %s) is incomplete: %s",
                 day, span[0], span[1], reason,
