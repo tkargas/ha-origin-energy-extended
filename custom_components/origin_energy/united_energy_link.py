@@ -25,7 +25,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .ue_fill import import_hours, market_days
+from .ue_fill import describe_missing, import_hours, market_days
 from .united_energy.api import MyEnergyApi
 from .united_energy.aura import MyEnergyAuraClient
 from .united_energy.auth import SignedIn
@@ -257,7 +257,17 @@ class UnitedEnergyLink:
         except MyEnergyError as err:
             raise HomeAssistantError(f"Could not read United Energy data: {err}") from err
         self._last_contact = dt_util.utcnow()
-        return import_hours(channels, day, tz)
+        hours = import_hours(channels, day, tz)
+        if hours is None:
+            reason = describe_missing(channels, day, tz)
+            _LOGGER.warning(
+                "United Energy data for %s (asked for %s to %s) is incomplete: %s",
+                day, span[0], span[1], reason,
+            )
+            raise HomeAssistantError(
+                f"United Energy does not have all of {day}: {reason}. Nothing was changed"
+            )
+        return hours
 
     # ------------------------------------------------------------------
     # Keep-alive

@@ -61,6 +61,45 @@ def day_complete(day: date, tz: tzinfo, now: datetime) -> bool:
     return local_day_bounds(day, tz)[1] <= now
 
 
+def describe_missing(channels: Mapping[str, Any], day: date, tz: tzinfo) -> str:
+    """Say why import_hours found no whole day: for the import button's error."""
+    if not channels:
+        return "the portal returned no meter data at all for those dates"
+    imports = {s: c for s, c in channels.items() if str(s)[:1].upper() == "E"}
+    found = ", ".join(
+        f"{s} ({min(c.days)} to {max(c.days)})" if c.days else f"{s} (no days)"
+        for s, c in channels.items()
+    )
+    if not imports:
+        return f"no import (E...) channel; the portal returned {found}"
+    start, end = local_day_bounds(day, tz)
+    missing: list[datetime] = []
+    nulls: list[datetime] = []
+    hour = start
+    while hour < end:
+        key = hour.astimezone(MARKET_TZ)
+        for channel in imports.values():
+            if key not in channel.hours:
+                missing.append(hour)
+                break
+            if str(channel.quality.get(key, "")).upper()[:1] == _NULL_QUALITY:
+                nulls.append(hour)
+                break
+        hour += timedelta(hours=1)
+    parts = []
+    if missing:
+        parts.append(
+            f"{len(missing)} hour(s) missing, first at "
+            f"{missing[0].astimezone(tz):%d %b %H:%M}"
+        )
+    if nulls:
+        parts.append(
+            f"{len(nulls)} hour(s) with null readings, first at "
+            f"{nulls[0].astimezone(tz):%d %b %H:%M}"
+        )
+    return f"{'; '.join(parts) or 'unknown'}; the portal returned {found}"
+
+
 def import_hours(
     channels: Mapping[str, Any], day: date, tz: tzinfo
 ) -> list[tuple[datetime, float]] | None:

@@ -766,10 +766,6 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
                     "Configure > Sign in to United Energy"
                 )
             hours = await link.async_fetch_day(day, tz)
-            if hours is None:
-                raise HomeAssistantError(
-                    f"United Energy does not have all of {day}; nothing was changed"
-                )
             # United Energy gives no prices.
             points = [(h, kwh, 0.0) for h, kwh in hours]
         else:
