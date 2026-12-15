@@ -14,6 +14,9 @@ distributor, United Energy, on its myEnergy portal. The rule, per local day
    once the day is over and United Energy has all of it.
 5. If neither has it yet, both are checked again next poll.
 
+When Origin cannot be reached at all, a poll still runs steps 1, 2 and 4:
+every day is treated as one Origin has nothing for.
+
 United Energy's hours are written into Origin's own consumption statistic so
 the Energy dashboard sees one continuous series. United Energy gives no
 prices, so those hours add nothing to the cost statistic.

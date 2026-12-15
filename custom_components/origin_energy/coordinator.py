@@ -16,7 +16,7 @@ import re
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -412,9 +412,24 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         return OriginEnergyApiClient(self._session, self._access_token)
 
     async def _async_update_data(self) -> OriginEnergyData:
-        # Resolve auth up front so an expired session raises before any of
-        # the import work, and surfaces as a re-auth prompt.
-        await self._async_api()
+        """One poll.
+
+        Origin being down (or its session revoked) must not stop United
+        Energy: the entry stays loaded, a poll that cannot reach Origin
+        still fills days from United Energy, and the poll schedule keeps
+        running. So an Origin failure is never raised as ConfigEntryAuthFailed
+        here (the coordinator stops polling after one); the re-auth prompt
+        is started by hand and the poll then fails as UpdateFailed.
+        """
+        # Resolve auth up front so an expired session is noticed before any
+        # of the import work.
+        try:
+            await self._async_api()
+        except ConfigEntryAuthFailed as err:
+            self.config_entry.async_start_reauth(self.hass)
+            await self._async_origin_down(err)
+        except UpdateFailed as err:
+            await self._async_origin_down(err)
 
         meter_total = None
         if self.manual_mode:
@@ -426,11 +441,16 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
             try:
                 async with self._import_lock:
                     await self._async_import_recent()
-                meter_total = await self._async_meter_total()
+            except ConfigEntryAuthFailed as err:
+                self.config_entry.async_start_reauth(self.hass)
+                await self._async_origin_down(err)
             except OriginEnergyApiError as err:
-                raise UpdateFailed(str(err)) from err
+                await self._async_origin_down(err)
             except (aiohttp.ClientError, TimeoutError) as err:
-                raise UpdateFailed(f"Error connecting to Origin Energy: {err}") from err
+                await self._async_origin_down(
+                    UpdateFailed(f"Error connecting to Origin Energy: {err}")
+                )
+            meter_total = await self._async_meter_total()
         else:
             # A first backfill is one query per week of history; running it
             # inline would block Home Assistant's startup for minutes on a
@@ -440,6 +460,52 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         return OriginEnergyData(
             last_updated=dt_util.utcnow(), meter_total=meter_total
         )
+
+    async def _async_origin_down(self, err: Exception) -> NoReturn:
+        """Origin could not be reached: fill from United Energy, then fail the poll.
+
+        Days are filled exactly as when Origin is reachable but has nothing
+        for them (see ue_fill.py): only days with no data at all, no manual
+        data, that are over and that United Energy has in full. Once written
+        they are kept, even if Origin has the day when it comes back.
+        """
+        _LOGGER.warning("Origin Energy could not be reached: %s", err)
+        if (
+            not self.manual_mode
+            and self.config_entry.data.get(CONF_BACKFILL_COMPLETE)
+            and self._united_energy_usable()
+        ):
+            try:
+                async with self._import_lock:
+                    await self._async_import_united_energy_only()
+            except Exception as ue_err:  # noqa: BLE001 - Origin's error is the one to report
+                _LOGGER.warning(
+                    "Could not fill from United Energy while Origin is down: %s", ue_err
+                )
+        raise UpdateFailed(str(err)) from err
+
+    async def _async_import_united_energy_only(self) -> None:
+        """The recent days, with nothing from Origin: United Energy fills what is empty."""
+        last_stat = await get_instance(self.hass).async_add_executor_job(
+            get_last_statistics, self.hass, 1, self.consumption_statistic_id, True, set()
+        )
+        if not last_stat:
+            return  # no series to continue: wait for Origin's first import
+        last_point = dt_util.utc_from_timestamp(
+            last_stat[self.consumption_statistic_id][0]["start"]
+        )
+        now = dt_util.now(self.timezone)
+        start = last_point - timedelta(days=OVERLAP_DAYS)
+        start = expand_to_local_days(start, start, self.timezone)[0]
+        end = now + timedelta(minutes=1)
+        cursor = await self._async_baseline_cursor(start)
+        if cursor is None:
+            consumption_sum, cost_sum = await self._async_sums_at(last_point)
+            cursor = _ImportCursor(consumption_sum, cost_sum, last_point)
+            start = last_point
+        cursor = await self._async_import(start, end, cursor, use_origin=False)
+        if not cursor.from_united_energy:
+            _LOGGER.debug("United Energy had no new whole days to fill while Origin is down")
 
     # ------------------------------------------------------------------
     # History backfill
@@ -959,8 +1025,12 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         start: datetime,
         end: datetime,
         cursor: _ImportCursor,
+        use_origin: bool = True,
     ) -> _ImportCursor:
         """Fetch `start`..`end` in windows, writing statistics a day at a time.
+
+        With use_origin False (Origin is down) nothing is fetched from Origin:
+        every day is written as if Origin had nothing for it.
 
         Origin caps a single query at a few days for sub-daily granularity,
         so long ranges are split. Each local day is written once every hour of
@@ -975,6 +1045,12 @@ class OriginEnergyCoordinator(DataUpdateCoordinator[OriginEnergyData]):
         window_start = start
         pending: list[tuple[datetime, float, float]] = []
         next_day = local_day(start, self.timezone)
+
+        if not use_origin:
+            await self._async_write_days(
+                next_day, local_day(end, self.timezone) + timedelta(days=1), start, [], cursor
+            )
+            window_start = end
 
         while window_start < end:
             window_end = min(window_start + window, end)

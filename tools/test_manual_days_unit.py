@@ -868,6 +868,74 @@ try:
 except HomeAssistantError:
     check("not signed in: refused", "HomeAssistantError", "HomeAssistantError")
 
+print("V. Origin is down: United Energy still fills, the poll fails, polling goes on")
+
+
+def origin_down(c, err):
+    async def _api():
+        raise err
+    c._async_api = _api
+    c.config_entry.data = {coord.CONF_BACKFILL_COMPLETE: True}
+    c.config_entry.async_start_reauth = MagicMock()
+
+
+def poll(c):
+    try:
+        run(c._async_update_data())
+        return "returned"
+    except UpdateFailed:
+        return "UpdateFailed"
+    except ConfigEntryAuthFailed:
+        return "ConfigEntryAuthFailed"
+
+
+store = Store()
+origin = FakeOrigin(hr(20, 0), hr(27, 23))
+run(make(store, origin, None)._async_backfill())
+link = FakeLink()
+c = make(store, origin, None, united_energy=link)
+origin_down(c, ConfigEntryAuthFailed("access_denied"))
+before = store.snapshot(OWN)
+check("revoked session: the poll fails as UpdateFailed (keeps polling)", poll(c), "UpdateFailed")
+check("...and the re-auth prompt is opened", c.config_entry.async_start_reauth.called, True)
+own = store.snapshot(OWN)
+check("days 28 and 29 filled from United Energy", {r["state"] for h, r in own.items() if h.day in (28, 29)}, {UE_KWH})
+check("today (30th, not over) not filled", [h for h in own if h.day == 30], [])
+check("Origin's days untouched", all(own[h] == r for h, r in before.items()), True)
+check("sums continuous", continuous(own), True)
+link.asked.clear()
+store.writes.clear()
+check("next poll: still failing", poll(c), "UpdateFailed")
+check("...filled days are not written again", store.writes, [])
+
+store = Store()
+run(make(store, origin, None)._async_backfill())
+link = FakeLink()
+c = make(store, origin, None, united_energy=link)
+origin_down(c, UpdateFailed("Error connecting to Origin Energy"))
+check("Origin unreachable: UpdateFailed", poll(c), "UpdateFailed")
+check("...no re-auth prompt for a connection error", c.config_entry.async_start_reauth.called, False)
+check("...United Energy still filled 28-29", {r["state"] for h, r in store.snapshot(OWN).items() if h.day in (28, 29)}, {UE_KWH})
+
+store = Store()
+run(make(store, origin, None)._async_backfill())
+before = store.snapshot(OWN)
+link = FakeLink(usable=False)
+c = make(store, origin, None, united_energy=link)
+origin_down(c, ConfigEntryAuthFailed("access_denied"))
+check("not signed in to United Energy: UpdateFailed", poll(c), "UpdateFailed")
+check("...nothing written", store.snapshot(OWN), before)
+
+store = Store()
+run(make(store, origin, None)._async_backfill())
+before = store.snapshot(OWN)
+link = FakeLink()
+c = make(store, origin, None, united_energy=link)
+c.manual_mode = True
+origin_down(c, ConfigEntryAuthFailed("access_denied"))
+check("Manual mode, Origin down: UpdateFailed", poll(c), "UpdateFailed")
+check("...nothing imported automatically", (store.snapshot(OWN) == before, link.asked), (True, []))
+
 print()
 if FAILURES:
     print(f"{FAILURES} check(s) FAILED")

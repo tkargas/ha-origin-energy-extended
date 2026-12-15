@@ -40,9 +40,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: OriginEnergyConfigEntry)
     coordinator.united_energy = UnitedEnergyLink(hass, entry)
     await coordinator.united_energy.async_load()
     entry.async_on_unload(coordinator.united_energy.async_close)
-    await coordinator.async_config_entry_first_refresh()
-
     entry.runtime_data = coordinator
+    # Not async_config_entry_first_refresh: that fails the whole setup when
+    # Origin is down or its session was revoked, which would also stop the
+    # United Energy fallback and hide Configure > Sign in to United Energy.
+    # A failed first poll just leaves the entities unavailable until a
+    # later poll succeeds; a revoked Origin session opens the re-auth
+    # prompt (see OriginEnergyCoordinator._async_update_data).
+    await coordinator.async_refresh()
+
     # Registered only once runtime_data exists: the listener reads it, and
     # the first refresh above can itself write to the entry.
     entry.async_on_unload(entry.add_update_listener(_async_entry_updated))

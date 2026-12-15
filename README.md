@@ -212,6 +212,14 @@ days add nothing to the cost statistic.
   on its own meanwhile.
 - Signing out stops new days being filled. Days already filled stay as they
   are.
+- **When Origin is down** (its site is unreachable, or its session was
+  revoked, e.g. by a password change): the integration still loads, so you
+  can still sign in to United Energy from Configure, and each update still
+  fills days from United Energy by the same rule, as if Origin had nothing
+  for them. The update is then reported as failed, so the Origin Energy
+  sensors show unavailable until Origin is back. A revoked session also
+  raises a "Reauthentication required" prompt for a new `auth0` cookie.
+  Days filled while Origin was down keep United Energy's data (rule 2).
 - Not yet tested against a live United Energy account: the portal is the
   one CitiPower and Powercor use, and the United Energy username suffix
   (`.UE`) is inferred. If sign-in is refused with the right password, try
