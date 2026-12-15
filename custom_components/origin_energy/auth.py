@@ -145,7 +145,15 @@ async def async_get_tokens(session: ClientSession) -> OriginEnergyTokens:
     if not match:
         error_match = re.search(r'"error"\s*:\s*"([^"]+)"', text)
         error = error_match.group(1) if error_match else None
-        if error in ("login_required", "consent_required", "interaction_required"):
+        # access_denied: the session exists but Auth0 will not continue it
+        # (a password change or "sign out everywhere" revoked it, or a rule
+        # blocked it). Retrying never helps; only a fresh cookie does.
+        if error in (
+            "login_required",
+            "consent_required",
+            "interaction_required",
+            "access_denied",
+        ):
             raise OriginEnergySessionExpired(
                 f"Origin Energy session is no longer valid ({error}). Sign in again "
                 "in your browser and import a fresh session cookie."
